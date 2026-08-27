@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A privacy-focused Tampermonkey userscript that connects arXiv abstract pages to your local Zotero library.
+A privacy-focused Tampermonkey userscript that connects arXiv abstract pages — and the Scholar Inbox digest — to your local Zotero library.
 
 It answers one question immediately: **is this paper already in Zotero?** If it is, the script opens the existing local PDF attachment so your annotations, highlights, and reading position remain intact. If it is not, the script can save the metadata and import the PDF into Zotero.
 
@@ -11,6 +11,7 @@ It answers one question immediately: **is this paper already in Zotero?** If it 
 - Detects canonical arXiv IDs and treats `v1`, `v2`, and later versions as the same paper.
 - Searches the local Zotero library by arXiv ID, URL, DOI, and exact title fallback.
 - Displays a compact status inside arXiv's **Access Paper** panel.
+- On the Scholar Inbox **Digest** page, adds a Zotero button to the right-side options bar of every paper card in **Relevant Papers**.
 - Opens the existing Zotero PDF attachment through `zotero://open-pdf`.
 - Saves new papers with title, authors, abstract, date, arXiv ID, URL, DOI, and categories.
 - Recovers a missing PDF by attaching it to the existing Zotero item instead of creating a duplicate parent item.
@@ -42,7 +43,7 @@ Open [arxiv-zotero-bridge.user.js](https://raw.githubusercontent.com/EricJin2002
 3. Replace the editor contents with `arxiv-zotero-bridge.user.js`.
 4. Save the script and open an arXiv abstract page.
 
-Allow Tampermonkey to connect to `127.0.0.1`, `localhost`, and `arxiv.org` when prompted.
+Allow Tampermonkey to connect to `127.0.0.1`, `localhost`, `arxiv.org`, and `scholar-inbox.com` when prompted.
 
 ## Status and actions
 
@@ -56,6 +57,25 @@ Allow Tampermonkey to connect to `127.0.0.1`, `localhost`, and `arxiv.org` when 
 | `Zotero connection unavailable` | Zotero is not reachable. Click **Start Zotero**. |
 
 The first local write may cause Zotero to request authorization. Choose **Always Allow**, because importing a PDF requires multiple consecutive local write operations.
+
+## Scholar Inbox Digest support
+
+On `www.scholar-inbox.com/digest`, the script watches the **Relevant Papers** list and adds one extra option — a red **Z** badge — to the vertical options bar on the right of every paper card. The badge carries a small status dot and a tooltip, and it checks your local Zotero automatically in the background as each card renders.
+
+| Button state | Dot | Click action |
+| --- | --- | --- |
+| Checking | — (spinner) | Working; safe to ignore. |
+| In Zotero · has PDF | green | Open the existing PDF in Zotero. |
+| In Zotero · no PDF | amber | Download the PDF into the existing item. |
+| Not in Zotero | red | Add the paper to Zotero (metadata + PDF when possible). |
+| Unknown | — | Click to check Zotero. |
+
+Behavior notes:
+
+- Papers with an arXiv ID are handled exactly like arXiv pages: canonical-ID matching, full arXiv metadata, and arXiv PDF import.
+- Non-arXiv papers are matched by DOI and then exact title. They are saved as a `journalArticle` (or `preprint` for bioRxiv/medRxiv/ChemRxiv), and their PDF is imported from the Scholar Inbox cached copy when the paper is cached.
+- Paper metadata for the digest is read from the page's own same-origin API and card DOM — the script never sends your digest data anywhere else.
+- The button only appears on the digest's **Relevant Papers** cards, not on the Trending bar.
 
 ## Matching
 

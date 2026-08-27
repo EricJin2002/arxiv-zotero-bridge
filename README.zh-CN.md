@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-一个注重隐私的 Tampermonkey / 油猴脚本，用来连接 arXiv abstract 页面与本机 Zotero 文献库。
+一个注重隐私的 Tampermonkey / 油猴脚本，用来连接 arXiv abstract 页面、Scholar Inbox digest 页面与本机 Zotero 文献库。
 
 它首先回答一个最常见的问题：**这篇论文是否已经收藏到 Zotero？** 如果已经收藏，脚本会打开原有的本地 PDF attachment，从而保留 Zotero 中的高亮、批注和阅读位置。如果尚未收藏，也可以一键保存元数据并导入 PDF。
 
@@ -11,6 +11,7 @@
 - 自动识别 canonical arXiv ID，将 `v1`、`v2` 等版本视为同一篇论文。
 - 按 arXiv ID、URL、DOI 查询本机 Zotero，并以精确标题作为 fallback。
 - 将紧凑状态栏融入 arXiv 的 **Access Paper** 区域。
+- 在 Scholar Inbox 的 **Digest** 页面，为 **Relevant Papers** 中每张卡片右侧的选项栏增加一个 Zotero 按钮。
 - 通过 `zotero://open-pdf` 打开 Zotero 中原有的 PDF attachment。
 - 保存新论文的标题、作者、摘要、日期、arXiv ID、URL、DOI 和分类。
 - 文献已存在但缺少 PDF 时，将 PDF 附加到原 item，而不是创建重复父条目。
@@ -42,7 +43,7 @@
 3. 用 `arxiv-zotero-bridge.user.js` 的内容替换编辑器内容。
 4. 保存后打开任意 arXiv abstract 页面。
 
-Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost` 和 `arxiv.org`。
+Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost`、`arxiv.org` 和 `scholar-inbox.com`。
 
 ## 状态与操作
 
@@ -56,6 +57,25 @@ Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost` 和 `ar
 | `Zotero connection unavailable` | 无法连接 Zotero；点击 **Start Zotero**。 |
 
 第一次进行本地写入时，Zotero 可能显示授权窗口。请选择 **始终允许 / Always Allow**，因为导入 PDF 需要多个连续的本地写操作。
+
+## Scholar Inbox Digest 支持
+
+在 `www.scholar-inbox.com/digest` 页面，脚本会监听 **Relevant Papers** 列表，并在每张卡片**右侧的垂直选项栏**里追加一个红色 **Z** 徽标按钮。按钮带一个状态小圆点和 tooltip，并会在每张卡片渲染时于后台自动检查本机 Zotero。
+
+| 按钮状态 | 圆点 | 点击操作 |
+| --- | --- | --- |
+| 检查中 | —（转圈） | 处理中，可忽略。 |
+| 已在 Zotero · 有 PDF | 绿 | 在 Zotero 中打开原有 PDF。 |
+| 已在 Zotero · 无 PDF | 黄 | 将 PDF 下载到已有 item。 |
+| 不在 Zotero | 红 | 把论文加入 Zotero（元数据 + 可能的 PDF）。 |
+| 未知 | — | 点击检查 Zotero。 |
+
+行为说明：
+
+- 带 arXiv ID 的论文与 arXiv 页面完全一致：canonical ID 匹配、完整 arXiv 元数据、arXiv PDF 导入。
+- 非 arXiv 论文按 DOI、再按精确标题匹配；保存为 `journalArticle`（bioRxiv/medRxiv/ChemRxiv 保存为 `preprint`），并在论文有缓存时导入 Scholar Inbox 的缓存 PDF。
+- digest 的论文元数据来自页面自身的同源 API 与卡片 DOM，脚本不会把你的 digest 数据发往任何别处。
+- 按钮只出现在 digest 的 **Relevant Papers** 卡片上，不出现在 Trending 栏。
 
 ## 匹配策略
 

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.0] - 2026-08-27
+
+- Added Scholar Inbox support: on `www.scholar-inbox.com/digest`, every card in the **Relevant Papers** list gets a Zotero button in its right-side options bar.
+- The digest button checks local Zotero automatically and adapts to the result: open the existing PDF, download a missing PDF, or add the paper (metadata + PDF import).
+- arXiv papers on the digest are handled like arXiv pages (canonical ID matching, arXiv metadata, arXiv PDF import); other papers are matched by DOI/exact title and import their Scholar Inbox cached PDF when available.
+- arXiv page behavior is unchanged; metadata and PDF import code paths are now shared between the arXiv and digest flows.
+
 ## [0.6.0] - 2026-08-20
 
 - Added automatic Zotero launch with a manual fallback and startup wait.

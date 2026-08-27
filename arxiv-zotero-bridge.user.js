@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         arXiv ↔ Zotero Bridge
 // @namespace    https://arxiv.org/
-// @version      0.6.0
-// @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment.
+// @version      0.7.0
+// @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment. Adds a Zotero action to Scholar Inbox digest paper cards.
 // @author       EricJin2002
 // @icon         https://arxiv.org/static/browse/0.3.4/images/icons/apple-touch-icon.png
 // @license      MIT
@@ -12,12 +12,15 @@
 // @updateURL    https://raw.githubusercontent.com/EricJin2002/arxiv-zotero-bridge/main/arxiv-zotero-bridge.user.js
 // @match        https://arxiv.org/abs/*
 // @match        https://www.arxiv.org/abs/*
+// @match        https://www.scholar-inbox.com/*
+// @match        https://scholar-inbox.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @connect      127.0.0.1
 // @connect      localhost
 // @connect      arxiv.org
+// @connect      scholar-inbox.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -73,6 +76,8 @@
       .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .trim();
   }
+
+  // ---------- Zotero local API ----------
 
   function gmRequestOnce(base, path) {
     return new Promise((resolve, reject) => {
@@ -252,6 +257,20 @@
     return (exactId ? 100 : 0) + (exactUrl ? 30 : 0) + (exactTitle ? 10 : 0);
   }
 
+  function pickBestCandidates(candidates) {
+    if (!candidates.length) return { status: 'missing' };
+    candidates.sort((a, b) => b.score - a.score);
+    const bestScore = candidates[0].score;
+    const best = candidates.filter((candidate) => candidate.score === bestScore);
+    const uniqueKeys = new Set(best.map(({ item }) => item.key || item.data?.key));
+
+    if (uniqueKeys.size > 1) {
+      log('Ambiguous Zotero matches', best.map(({ item, score }) => ({ key: item.key, score, title: item.data?.title })));
+      return { status: 'ambiguous', matches: best.map(({ item }) => item) };
+    }
+    return { status: 'found', item: best[0].item };
+  }
+
   async function findZoteroItemByArxivId(arxivId, pageTitle) {
     const byId = await searchZotero(arxivId);
     let candidates = byId
@@ -265,17 +284,27 @@
         .filter(({ score }) => score >= 10);
     }
 
-    if (!candidates.length) return { status: 'missing' };
-    candidates.sort((a, b) => b.score - a.score);
-    const bestScore = candidates[0].score;
-    const best = candidates.filter((candidate) => candidate.score === bestScore);
-    const uniqueKeys = new Set(best.map(({ item }) => item.key || item.data?.key));
+    return pickBestCandidates(candidates);
+  }
 
-    if (uniqueKeys.size > 1) {
-      log('Ambiguous Zotero matches', best.map(({ item, score }) => ({ key: item.key, score, title: item.data?.title })));
-      return { status: 'ambiguous', matches: best.map(({ item }) => item) };
+  function scoreByTextCandidate(item, { title, doi }) {
+    const data = item?.data || {};
+    if (item.data?.itemType === 'attachment') return 0;
+    if (doi && data.DOI && normalizeText(data.DOI) === normalizeText(doi)) return 100;
+    if (title && data.title && normalizeText(data.title) === normalizeText(title)) return 60;
+    return 0;
+  }
+
+  async function findZoteroItemByText({ title, doi }) {
+    if (!title && !doi) return { status: 'missing' };
+    for (const query of [doi, title].filter(Boolean)) {
+      const items = await searchZotero(query, { topOnly: true });
+      const candidates = items
+        .map((item) => ({ item, score: scoreByTextCandidate(item, { title, doi }) }))
+        .filter(({ score }) => score >= 60);
+      if (candidates.length) return pickBestCandidates(candidates);
     }
-    return { status: 'found', item: best[0].item };
+    return { status: 'missing' };
   }
 
   function isPdfAttachment(item) {
@@ -325,6 +354,8 @@
     location.href = `zotero://open-pdf/library/items/${encodeURIComponent(key)}`;
   }
 
+  // ---------- arXiv metadata ----------
+
   function metaContents(name) {
     return [...document.querySelectorAll(`meta[name="${name}"]`)]
       .map((node) => node.content?.trim())
@@ -369,33 +400,73 @@
       .filter(Boolean))];
   }
 
-  function buildZoteroItem(arxivId) {
-    const title = firstMeta('citation_title', 'dc.title') || getPageTitle();
-    const authors = metaContents('citation_author');
-    const date = firstMeta('citation_date', 'dc.date');
-    const canonicalUrl = `https://arxiv.org/abs/${arxivId}`;
-    const categories = getCategories();
-    const doi = getDoi();
+  function arxivMetaFromDom(arxivId) {
+    return {
+      arxivId,
+      title: firstMeta('citation_title', 'dc.title') || getPageTitle(),
+      authors: metaContents('citation_author'),
+      date: firstMeta('citation_date', 'dc.date'),
+      abstract: getAbstract(),
+      doi: getDoi(),
+      categories: getCategories(),
+      pdfUrl: firstMeta('citation_pdf_url') || `https://arxiv.org/pdf/${arxivId}`,
+    };
+  }
 
-    if (!title || !authors.length) {
+  async function fetchArxivAbsMeta(arxivId) {
+    const response = await rawRequest({ url: `https://arxiv.org/abs/${arxivId}`, timeout: 30000 });
+    const doc = new DOMParser().parseFromString(response.responseText, 'text/html');
+    const metaName = (name) => [...doc.querySelectorAll(`meta[name="${name}"]`)]
+      .map((node) => node.getAttribute('content')?.trim() || '')
+      .filter(Boolean);
+    const title = metaName('citation_title')[0]
+      || (doc.querySelector('h1.title')?.textContent || '').replace(/^\s*Title:\s*/i, '').replace(/\s+/g, ' ').trim();
+    const authors = metaName('citation_author');
+    const date = metaName('citation_date')[0] || metaName('dc.date')[0] || '';
+    const abstract = (doc.querySelector('blockquote.abstract, .abstract.mathjax')?.textContent || '')
+      .replace(/^\s*Abstract:\s*/i, '').replace(/\s+/g, ' ').trim();
+    let doi = '';
+    for (const candidate of [...metaName('citation_doi'), ...metaName('dc.identifier'), doc.querySelector('.doi a')?.textContent || '']) {
+      const match = candidate.match(/10\.\d{4,9}\/[-._;()/:A-Z0-9]+/i);
+      if (match) { doi = match[0].replace(/[.,;]+$/, ''); break; }
+    }
+    const categoryValues = [...metaName('citation_keywords'), ...metaName('keywords'), doc.querySelector('.primary-subject')?.textContent || ''];
+    const categories = [...new Set(categoryValues
+      .flatMap((value) => value.split(/[,;]/))
+      .map((value) => value.trim())
+      .filter(Boolean))];
+    if (!title || !authors.length) throw new Error(`arXiv metadata for ${arxivId} is incomplete`);
+    return {
+      arxivId,
+      title,
+      authors,
+      date,
+      abstract,
+      doi,
+      categories,
+      pdfUrl: metaName('citation_pdf_url')[0] || `https://arxiv.org/pdf/${arxivId}`,
+    };
+  }
+
+  function buildArxivZoteroItem(meta) {
+    if (!meta.title || !meta.authors.length) {
       throw new Error('arXiv metadata is incomplete (title or authors missing)');
     }
-
     return {
-      id: `arxiv-${arxivId.replace(/[^a-z0-9]/gi, '-')}`,
+      id: `arxiv-${meta.arxivId.replace(/[^a-z0-9]/gi, '-')}`,
       itemType: 'preprint',
-      title,
-      creators: authors.map((name) => ({ creatorType: 'author', name })),
-      abstractNote: getAbstract(),
-      date,
-      DOI: doi,
-      url: canonicalUrl,
+      title: meta.title,
+      creators: meta.authors.map((name) => ({ creatorType: 'author', name })),
+      abstractNote: meta.abstract,
+      date: meta.date,
+      DOI: meta.doi,
+      url: `https://arxiv.org/abs/${meta.arxivId}`,
       repository: 'arXiv',
-      archiveID: `arXiv:${arxivId}`,
+      archiveID: `arXiv:${meta.arxivId}`,
       libraryCatalog: 'arXiv.org',
-      extra: `arXiv:${arxivId}${categories.length ? ` [${categories.join(', ')}]` : ''}`,
+      extra: `arXiv:${meta.arxivId}${meta.categories.length ? ` [${meta.categories.join(', ')}]` : ''}`,
       accessDate: 'CURRENT_TIMESTAMP',
-      tags: categories.map((tag) => ({ tag })),
+      tags: meta.categories.map((tag) => ({ tag })),
       notes: [],
       // PDF is imported in a second, observable step after Zotero creates the
       // parent item. This avoids Connector's opaque asynchronous downloader.
@@ -403,12 +474,11 @@
     };
   }
 
-  async function addToZotero(arxivId) {
+  async function saveZoteroItem(item, uri) {
     const sessionID = `arxiv-bridge-${crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`}`;
-    const item = buildZoteroItem(arxivId);
     await connectorPost('/connector/saveItems', {
       items: [item],
-      uri: `https://arxiv.org/abs/${arxivId}`,
+      uri,
       sessionID,
     });
   }
@@ -419,7 +489,7 @@
     try {
       return await operation();
     } catch (error) {
-      throw Object.assign(new Error(`${label}: ${error?.message || error}`), { status: error?.status, cause: error });
+      throw Object.assign(new Error(`${label}: ${error?.message || error}`), { status: error?.status, offline: error?.offline, cause: error });
     }
   }
 
@@ -575,22 +645,36 @@
     };
   }
 
-  async function downloadPdfToExistingItem(parentItem, arxivId, onProgress) {
-    const parentKey = parentItem.key || parentItem.data?.key;
-    if (!parentKey) throw new Error('Existing Zotero item has no key');
-    const pdfUrl = firstMeta('citation_pdf_url') || `https://arxiv.org/pdf/${arxivId}`;
-    const pdfResponse = await atStage('Download arXiv PDF', () => rawRequest({
-      url: pdfUrl,
-      responseType: 'arraybuffer',
-      timeout: 120000,
-      onProgress,
-    }));
-    const pdf = pdfResponse.response;
+  // ---------- PDF download & import ----------
+
+  async function fetchPdfBytes(pdfUrl, onProgress) {
+    let host = '';
+    try { host = new URL(pdfUrl).hostname; } catch (_error) { /* not a URL */ }
+    let buffer;
+    if (SIB.hosts.has(host)) {
+      // Same-origin downloads go through the page context so session cookies are sent.
+      buffer = await atStage('Download PDF', () => sibSameOriginDownload(pdfUrl, onProgress));
+    } else {
+      const response = await atStage('Download PDF', () => rawRequest({
+        url: pdfUrl,
+        responseType: 'arraybuffer',
+        timeout: 120000,
+        onProgress,
+      }));
+      buffer = response.response;
+    }
     // Values returned by GM_xmlhttpRequest may come from another JS realm, where
     // `instanceof ArrayBuffer` is false even though the value is a valid ArrayBuffer.
-    if (!pdf || typeof pdf.byteLength !== 'number' || !pdf.byteLength) {
-      throw new Error('arXiv returned an empty PDF');
+    if (!buffer || typeof buffer.byteLength !== 'number' || !buffer.byteLength) {
+      throw new Error('Server returned an empty PDF');
     }
+    return buffer;
+  }
+
+  async function downloadPdfToExistingItem(parentItem, { pdfUrl, filename, onProgress }) {
+    const parentKey = parentItem.key || parentItem.data?.key;
+    if (!parentKey) throw new Error('Existing Zotero item has no key');
+    const pdf = await fetchPdfBytes(pdfUrl, onProgress);
     onProgress?.({ stage: 'importing', loaded: pdf.byteLength, total: pdf.byteLength, lengthComputable: true });
 
     let credentials = await atStage('Get write permission', () => getLocalWriteCredentials());
@@ -604,7 +688,6 @@
       }
     }
 
-    const filename = `${arxivId.replace('/', '_')}.pdf`;
     if (!attachmentKey) {
       const attachment = {
         itemType: 'attachment',
@@ -682,6 +765,8 @@
       data: `upload=${encodeURIComponent(upload.uploadKey)}`,
     }));
   }
+
+  // ---------- arXiv page UI ----------
 
   function createUi() {
     const style = document.createElement('style');
@@ -781,7 +866,7 @@
   async function handleAdd(ui, arxivId) {
     renderStatus(ui, { text: 'Saving metadata to Zotero…' });
     try {
-      await addToZotero(arxivId);
+      await saveZoteroItem(buildArxivZoteroItem(arxivMetaFromDom(arxivId)), `https://arxiv.org/abs/${arxivId}`);
       renderStatus(ui, { text: 'Metadata saved · preparing PDF…', tone: 'ok' });
 
       // Connector saving may return just before the new parent becomes visible
@@ -813,19 +898,23 @@
   async function handleDownloadPdf(ui, item, arxivId) {
     renderStatus(ui, { text: 'Downloading PDF…', progress: { percent: null } });
     try {
-      await downloadPdfToExistingItem(item, arxivId, (event) => {
-        if (event.stage === 'importing') {
-          renderStatus(ui, { text: 'Writing PDF to Zotero…', progress: { percent: 100 } });
-          return;
-        }
-        const loadedMb = (event.loaded / 1048576).toFixed(1);
-        if (event.lengthComputable && event.total > 0) {
-          const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
-          const totalMb = (event.total / 1048576).toFixed(1);
-          renderStatus(ui, { text: `Downloading PDF… ${percent}% · ${loadedMb}/${totalMb} MB`, progress: { percent } });
-        } else {
-          renderStatus(ui, { text: `Downloading PDF… ${loadedMb} MB`, progress: { percent: null } });
-        }
+      await downloadPdfToExistingItem(item, {
+        pdfUrl: firstMeta('citation_pdf_url') || `https://arxiv.org/pdf/${arxivId}`,
+        filename: `${arxivId.replace('/', '_')}.pdf`,
+        onProgress: (event) => {
+          if (event.stage === 'importing') {
+            renderStatus(ui, { text: 'Writing PDF to Zotero…', progress: { percent: 100 } });
+            return;
+          }
+          const loadedMb = (event.loaded / 1048576).toFixed(1);
+          if (event.lengthComputable && event.total > 0) {
+            const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+            const totalMb = (event.total / 1048576).toFixed(1);
+            renderStatus(ui, { text: `Downloading PDF… ${percent}% · ${loadedMb}/${totalMb} MB`, progress: { percent } });
+          } else {
+            renderStatus(ui, { text: `Downloading PDF… ${loadedMb} MB`, progress: { percent: null } });
+          }
+        },
       });
       for (let attempt = 0; attempt < 8; attempt += 1) {
         await delay(600);
@@ -906,10 +995,918 @@
     }
   }
 
+  // ---------- Scholar Inbox digest integration ----------
+  //
+  // On scholar-inbox.com/digest the "Relevant Papers" list renders one card per
+  // paper. Each card has a vertical options bar (aria-label="paper menu") on
+  // its right side. This module appends one extra option — a Zotero button —
+  // to every rendered card.
+  //
+  // Button states (red "Z" badge with a status dot):
+  //   unknown : click → check Zotero
+  //   missing : red dot, click → add to Zotero (metadata + PDF when possible)
+  //   nopdf   : amber dot, click → import the PDF into the existing item
+  //   ok      : green dot, click → open the existing PDF in Zotero
+
+  const SIB = {
+    hosts: new Set(['scholar-inbox.com', 'www.scholar-inbox.com']),
+    digestPath: '/digest',
+    menuSelector: '[aria-label="paper menu"]',
+    wrapperAttr: 'data-lazy-paper-digest-index',
+    headingText: 'Relevant Papers',
+    pdfCacheBase: 'https://www.scholar-inbox.com/papers/',
+    maxDigestPages: 40,
+    preprintSources: new Set(['arxiv', 'biorxiv', 'medrxiv', 'chemrxiv']),
+  };
+
+  const sib = {
+    observer: null,
+    watcherTimer: 0,
+    stylesInjected: false,
+    rows: [],
+    titleMapCache: null,
+    pageMeta: null,
+    pagesFetched: 0,
+    rowsInFlight: null,
+    indexAligned: null,
+    cards: new Map(),
+    state: new Map(),
+    lastInfo: new Map(),
+    busy: new Set(),
+    autoQueue: new Set(),
+    autoAttempts: new Map(),
+    autoRunning: false,
+    autoCheckPausedUntil: 0,
+    progressEl: null,
+  };
+
+  const SIB_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="11" fill="#b31b1b"></circle><text x="12" y="16.3" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#fff">Z</text></svg>';
+
+  const SIB_STATE_TITLES = {
+    unknown: 'Zotero: check status',
+    busy: 'Zotero: working…',
+    missing: 'Zotero: not in library — click to add',
+    nopdf: 'Zotero: in library, no PDF — click to download PDF',
+    ok: 'Zotero: in library — click to open PDF',
+  };
+
+  const SIB_STYLE_ID = 'azb-sib-style';
+
+  function sibEnsureStyles() {
+    if (sib.stylesInjected || document.getElementById(SIB_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = SIB_STYLE_ID;
+    style.textContent = `
+      .azb-btn {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        min-height: 36px;
+        padding: 6px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .azb-btn:hover { background: rgba(127, 127, 127, .16); }
+      .azb-btn:focus-visible { outline: 2px solid #4a90d9; outline-offset: -2px; }
+      .azb-btn svg { width: 22px; height: 22px; display: block; }
+      .azb-btn::after {
+        content: '';
+        position: absolute;
+        top: 5px;
+        right: 7px;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: transparent;
+        box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .8);
+      }
+      .azb-btn[data-state='missing']::after { background: #c0392b; }
+      .azb-btn[data-state='nopdf']::after { background: #d99a2b; }
+      .azb-btn[data-state='ok']::after { background: #2e9e44; }
+      .azb-btn[data-state='busy']::after { display: none; }
+      .azb-btn[data-state='busy'] { cursor: progress; }
+      .azb-btn[data-state='busy'] svg { opacity: .45; }
+      .azb-btn[data-state='busy']::before {
+        content: '';
+        position: absolute;
+        inset: 4px;
+        border-radius: 50%;
+        border: 2px solid transparent;
+        border-top-color: #b31b1b;
+        animation: azb-spin .8s linear infinite;
+      }
+      @keyframes azb-spin { to { transform: rotate(360deg); } }
+      #azb-toast-wrap {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 2147483000;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        max-width: min(380px, calc(100vw - 32px));
+      }
+      .azb-toast {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: #26221f;
+        color: #f5f1ea;
+        font-family: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.4;
+        box-shadow: 0 6px 24px rgba(0, 0, 0, .28);
+        border: 1px solid rgba(255, 255, 255, .08);
+        border-left-width: 3px;
+        animation: azb-toast-in .18s ease-out;
+      }
+      .azb-toast-info { border-left-color: #4a90d9; }
+      .azb-toast-ok { border-left-color: #3f9e58; }
+      .azb-toast-warn { border-left-color: #d99a2b; }
+      .azb-toast-progress { border-left-color: #b31b1b; }
+      .azb-toast-out { opacity: 0; transform: translateY(6px); transition: opacity .25s, transform .25s; }
+      .azb-toast-text { flex: 1; }
+      .azb-toast-action {
+        border: 0;
+        border-radius: 6px;
+        padding: 6px 10px;
+        background: #b31b1b;
+        color: #fff;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .azb-toast-action:hover { background: #8f1515; }
+      .azb-toast-close {
+        border: 0;
+        background: transparent;
+        color: rgba(245, 241, 234, .6);
+        font-size: 12px;
+        cursor: pointer;
+        padding: 2px 4px;
+      }
+      .azb-toast-close:hover { color: #fff; }
+      .azb-toast-bar {
+        flex: 0 0 100%;
+        height: 4px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, .15);
+        overflow: hidden;
+      }
+      .azb-toast-bar-fill { height: 100%; background: #b31b1b; transition: width .2s; }
+      @keyframes azb-toast-in { from { opacity: 0; transform: translateY(8px); } }
+    `;
+    document.head.appendChild(style);
+    sib.stylesInjected = true;
+  }
+
+  function sibWatchPathname() {
+    if (!SIB.hosts.has(location.hostname)) return;
+    const toggle = () => {
+      if (location.pathname === SIB.digestPath) sibStartDigest();
+      else sibStopObserver();
+    };
+    toggle();
+    sib.watcherTimer = setInterval(toggle, 800);
+  }
+
+  function sibStopObserver() {
+    if (sib.observer) {
+      sib.observer.disconnect();
+      sib.observer = null;
+    }
+  }
+
+  function sibStartDigest() {
+    sibEnsureStyles();
+    if (!sib.observer) {
+      sib.observer = new MutationObserver(() => sibProcessCardsDebounced());
+      sib.observer.observe(document.body, { childList: true, subtree: true });
+    }
+    sibProcessCards();
+  }
+
+  let sibProcessTimer = 0;
+
+  function sibProcessCardsDebounced() {
+    if (sibProcessTimer) return;
+    sibProcessTimer = setTimeout(() => {
+      sibProcessTimer = 0;
+      sibProcessCards();
+    }, 120);
+  }
+
+  function sibCollectCards() {
+    const out = [];
+    const seen = new Set();
+    const push = (cardRoot, menu, index) => {
+      if (!menu || seen.has(menu)) return;
+      seen.add(menu);
+      out.push({ cardRoot, menu, index });
+    };
+
+    const wrappers = document.querySelectorAll(`[${SIB.wrapperAttr}]`);
+    if (wrappers.length) {
+      for (const wrapper of wrappers) {
+        const menu = wrapper.querySelector(SIB.menuSelector);
+        if (!menu) continue;
+        const cardRoot = menu.closest('div[id^="paper-"]') || wrapper;
+        push(cardRoot, menu, Number.parseInt(wrapper.getAttribute(SIB.wrapperAttr), 10));
+      }
+      return out;
+    }
+
+    // Fallback if the app renames the wrapper attribute: scope to the section
+    // after the "Relevant Papers" heading.
+    const heading = [...document.querySelectorAll('.MuiTypography-root')]
+      .find((el) => el.textContent?.trim() === SIB.headingText);
+    if (!heading || !heading.parentElement) return out;
+    for (const menu of heading.parentElement.querySelectorAll(SIB.menuSelector)) {
+      if (!(heading.compareDocumentPosition(menu) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+      push(menu.closest('div[id^="paper-"]') || menu, menu, Number.NaN);
+    }
+    return out;
+  }
+
+  function sibProcessCards() {
+    if (location.pathname !== SIB.digestPath) return;
+    for (const { cardRoot, menu, index } of sibCollectCards()) {
+      if (menu.querySelector('[data-azb="1"]')) continue;
+      sibInjectButton(cardRoot, menu, index);
+    }
+  }
+
+  function sibCardKey(cardRoot) {
+    if (cardRoot.id) return cardRoot.id;
+    const title = cardRoot.querySelector('h3')?.textContent || '';
+    return `t:${normalizeText(title)}`;
+  }
+
+  function sibInjectButton(cardRoot, menu, index) {
+    const proto = Array.from(menu.children)
+      .find((node) => /MuiListItem-root/.test(node.className || ''))
+      || menu.firstElementChild;
+    const item = proto ? proto.cloneNode(false) : document.createElement('div');
+    if (!proto) item.className = 'MuiListItem-root';
+    item.setAttribute('data-azb', '1');
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'azb-btn';
+    btn.dataset.state = 'unknown';
+    btn.innerHTML = SIB_ICON_SVG;
+    item.appendChild(btn);
+
+    const overflowButton = menu.querySelector('[aria-label="more options"]');
+    const overflowItem = overflowButton ? overflowButton.closest('.MuiListItem-root') : null;
+    if (overflowItem && !overflowItem.contains(item)) menu.insertBefore(item, overflowItem);
+    else menu.appendChild(item);
+
+    const key = sibCardKey(cardRoot);
+    const entry = { cardRoot, menu, btn, index, key };
+    sib.cards.set(key, entry);
+    sibApplyState(entry, sib.state.get(key) ?? 'unknown');
+    btn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void sibHandleClick(entry);
+    });
+    sibQueueAutoCheck(entry);
+    log('SIB injected Zotero button', key);
+  }
+
+  function sibApplyState(entry, state) {
+    entry.btn.dataset.state = state;
+    const title = SIB_STATE_TITLES[state] || 'Zotero';
+    entry.btn.title = title;
+    entry.btn.setAttribute('aria-label', title);
+  }
+
+  function sibSetState(entry, state, info) {
+    sib.state.set(entry.key, state);
+    if (info) sib.lastInfo.set(entry.key, info);
+    sibApplyState(entry, state);
+    log('SIB state', entry.key, state);
+  }
+
+  // ---------- Scholar Inbox paper data ----------
+
+  function sibDomData(cardRoot) {
+    const titleEl = cardRoot.querySelector('h3');
+    const title = titleEl ? titleEl.textContent.replace(/\s+/g, ' ').trim() : '';
+    const href = titleEl?.querySelector('a')?.href || '';
+    let arxivId = href ? getArxivId(href) : null;
+    if (!arxivId) {
+      for (const anchor of cardRoot.querySelectorAll('a[href*="arxiv.org/abs/"], a[href*="arxiv.org/pdf/"]')) {
+        arxivId = getArxivId(anchor.href);
+        if (arxivId) break;
+      }
+    }
+    return { title, url: href, arxivId };
+  }
+
+  function sibFormatDigestDate(value) {
+    if (!value) return '';
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(date.getUTCDate()).padStart(2, '0');
+    return `${mm}-${dd}-${date.getUTCFullYear()}`;
+  }
+
+  function sibDigestPagePath(page) {
+    const params = new URLSearchParams();
+    params.set('p', String(page));
+    const meta = sib.pageMeta;
+    if (meta?.custom) {
+      if (meta.from) params.set('from', meta.from);
+      if (meta.to) params.set('to', meta.to);
+    } else if (meta?.date) {
+      params.set('date', meta.date);
+    }
+    return `/?${params.toString()}`;
+  }
+
+  function sibDigestMeta(data) {
+    return {
+      custom: Boolean(data.custom_digest_range),
+      from: sibFormatDigestDate(data.from_date),
+      to: sibFormatDigestDate(data.to_date),
+      date: sibFormatDigestDate(data.current_digest_date),
+      hasMore: Boolean(data.has_more_papers_in_digest),
+    };
+  }
+
+  function sibFetchJson(path) {
+    // Same-origin request from the page context so the session cookie is sent.
+    return fetch(path, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+      redirect: 'follow',
+    }).then((response) => {
+      if (!response.ok) {
+        const error = new Error(`Scholar Inbox HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+      return response.json();
+    });
+  }
+
+  function sibRowTitleKey(row) {
+    return row?.title ? `t:${normalizeText(row.title)}` : '';
+  }
+
+  function sibTitleMap() {
+    if (!sib.titleMapCache) {
+      sib.titleMapCache = new Map();
+      for (const row of sib.rows) {
+        const key = sibRowTitleKey(row);
+        if (key && !sib.titleMapCache.has(key)) sib.titleMapCache.set(key, row);
+      }
+    }
+    return sib.titleMapCache;
+  }
+
+  function sibVerifyIndexAlignment() {
+    const firstEntry = [...sib.cards.values()].find((entry) => entry.index === 0);
+    if (!firstEntry || !sib.rows.length) {
+      sib.indexAligned = false;
+      return;
+    }
+    const domTitle = sibDomData(firstEntry.cardRoot).title;
+    sib.indexAligned = Boolean(domTitle) && normalizeText(domTitle) === normalizeText(sib.rows[0]?.title);
+  }
+
+  async function sibEnsureRows() {
+    if (!sib.rowsInFlight) {
+      sib.rowsInFlight = sibFetchJson(sibDigestPagePath(0))
+        .then((data) => {
+          sib.rows = Array.isArray(data.digest_df) ? data.digest_df : [];
+          sib.titleMapCache = null;
+          sib.pageMeta = sibDigestMeta(data);
+          sib.pagesFetched = 1;
+          log('SIB loaded digest page 0,', sib.rows.length, 'papers');
+          return sib.rows;
+        })
+        .catch((error) => {
+          log('SIB digest data fetch failed:', error);
+          return [];
+        })
+        .finally(() => {
+          sib.rowsInFlight = null;
+          sibRetestUnknownCards();
+        });
+    }
+    return sib.rowsInFlight;
+  }
+
+  async function sibEnsureRow(index, cardRoot) {
+    await sibEnsureRows();
+    const domTitle = sibDomData(cardRoot).title;
+    if (Number.isNaN(index) || index < 0) return sibTitleMap().get(`t:${normalizeText(domTitle)}`) || null;
+    let guard = 0;
+    while (
+      index >= sib.rows.length
+      && sib.rows.length > 0
+      && sib.pageMeta?.hasMore !== false
+      && sib.pagesFetched < SIB.maxDigestPages
+      && guard < 60
+    ) {
+      guard += 1;
+      try {
+        const data = await sibFetchJson(sibDigestPagePath(sib.pagesFetched));
+        const batch = Array.isArray(data.digest_df) ? data.digest_df : [];
+        sib.rows = sib.rows.concat(batch);
+        sib.titleMapCache = null;
+        const meta = sibDigestMeta(data);
+        sib.pageMeta = { ...sib.pageMeta, ...meta, from: meta.from || sib.pageMeta?.from || '', to: meta.to || sib.pageMeta?.to || '' };
+        sib.pagesFetched += 1;
+        if (!batch.length) break;
+      } catch (error) {
+        log('SIB digest page fetch failed:', error);
+        break;
+      }
+    }
+    if (index < sib.rows.length && sib.rows.length > 0) {
+      if (sib.indexAligned === null) sibVerifyIndexAlignment();
+      if (sib.indexAligned) return sib.rows[index];
+    }
+    return sibTitleMap().get(`t:${normalizeText(domTitle)}`) || null;
+  }
+
+  async function sibResolvePaper(entry) {
+    const dom = sibDomData(entry.cardRoot);
+    const row = await sibEnsureRow(entry.index, entry.cardRoot);
+    const paper = {
+      paperId: row?.paper_id ?? null,
+      title: row?.title || dom.title,
+      authors: typeof row?.authors === 'string' ? row.authors.split(',').map((value) => value.trim()).filter(Boolean) : [],
+      abstract: row?.abstract || '',
+      date: row?.date || row?.publication_date || row?.pub_date || row?.year || '',
+      doi: row?.doi || row?.DOI || null,
+      source: row?.source || '',
+      url: row?.url || dom.url || '',
+      arxivId: row?.arxiv_id || dom.arxivId || null,
+      arxivesDoi: row?.arxives_doi || null,
+      paperSourceId: row?.paper_source_id ?? null,
+      venue: row?.venue || row?.journal || null,
+      cachedPdf: Boolean(row?.is_cached && row?.cache_file_name),
+      cacheFileName: row?.cache_file_name || null,
+      pdfUrl: null,
+    };
+    if (!paper.arxivId && paper.url) paper.arxivId = getArxivId(paper.url);
+    if (paper.arxivId) {
+      paper.pdfUrl = `https://arxiv.org/pdf/${paper.arxivId}`;
+    } else if (paper.cachedPdf) {
+      paper.pdfUrl = `${SIB.pdfCacheBase}${encodeURIComponent(paper.cacheFileName)}`;
+    } else if (paper.url && (/\.(pdf)(?:[?#]|$)/i.test(paper.url) || /\/pdf\/[^\s/]+$/i.test(paper.url))) {
+      paper.pdfUrl = paper.url;
+    }
+    if (!paper.title) return null;
+    return paper;
+  }
+
+  // ---------- Scholar Inbox Zotero actions ----------
+
+  async function buildSibZoteroItem(paper) {
+    if (paper.arxivId) {
+      try {
+        return buildArxivZoteroItem(await fetchArxivAbsMeta(paper.arxivId));
+      } catch (error) {
+        log('SIB arXiv metadata fetch failed, falling back to page data:', error?.message);
+      }
+    }
+    if (!paper.title) throw new Error('Paper title is missing');
+    const authors = paper.authors.length ? paper.authors : ['Unknown'];
+    const source = String(paper.source || '').toLowerCase();
+    const isArxiv = Boolean(paper.arxivId);
+    const isPreprint = isArxiv || SIB.preprintSources.has(source) || Boolean(paper.arxivesDoi);
+    let preprintUrl = paper.url;
+    if (paper.arxivesDoi && source === 'biorxiv') preprintUrl = `https://www.biorxiv.org/content/${paper.arxivesDoi}`;
+    else if (paper.arxivesDoi && source === 'medrxiv') preprintUrl = `https://www.medrxiv.org/content/${paper.arxivesDoi}`;
+    else if (paper.arxivesDoi && source === 'chemrxiv') preprintUrl = `https://chemrxiv.org/engage/chemrxiv/article-details/${paper.paperSourceId || paper.arxivesDoi}`;
+
+    const item = {
+      id: `sib-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      itemType: isPreprint ? 'preprint' : 'journalArticle',
+      title: paper.title,
+      creators: authors.map((name) => ({ creatorType: 'author', name })),
+      abstractNote: paper.abstract || '',
+      date: paper.date || '',
+      url: isArxiv ? `https://arxiv.org/abs/${paper.arxivId}` : (isPreprint ? (preprintUrl || paper.url) : (paper.url || '')),
+      accessDate: 'CURRENT_TIMESTAMP',
+      tags: [],
+      notes: [],
+      attachments: [],
+    };
+    if (paper.doi) item.DOI = paper.doi;
+    if (isArxiv) {
+      item.repository = 'arXiv';
+      item.archiveID = `arXiv:${paper.arxivId}`;
+      item.libraryCatalog = 'arXiv.org';
+      item.extra = `arXiv:${paper.arxivId}`;
+    } else if (isPreprint && paper.arxivesDoi) {
+      item.repository = source || 'Preprint';
+      item.archiveID = `${item.repository}:${paper.arxivesDoi}`;
+      item.libraryCatalog = item.repository;
+    } else if (paper.venue) {
+      item.publicationTitle = paper.venue;
+    }
+    return item;
+  }
+
+  function sibPdfFilename(paper) {
+    if (paper.arxivId) return `${paper.arxivId.replace('/', '_')}.pdf`;
+    const base = (paper.title || 'paper').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'paper';
+    return `${base}.pdf`;
+  }
+
+  async function sibAddToZotero(entry, paper) {
+    sibProgressToast('Saving metadata to Zotero…');
+    const item = await buildSibZoteroItem(paper);
+    await saveZoteroItem(item, paper.url || location.href);
+    sibProgressToast('Metadata saved · preparing PDF…', true);
+
+    let match = null;
+    for (let attempt = 0; attempt < 10 && !match; attempt += 1) {
+      await delay(attempt < 3 ? 350 : 700);
+      const found = paper.arxivId
+        ? await findZoteroItemByArxivId(paper.arxivId, paper.title)
+        : await findZoteroItemByText({ title: paper.title, doi: paper.doi });
+      if (found.status === 'found') match = found;
+    }
+    if (!match) {
+      sibRemoveProgressToast();
+      sibToast('Metadata saved · waiting for Zotero index', 'warn', 8000);
+      return;
+    }
+
+    sib.lastInfo.set(entry.key, { item: match.item, pdfs: [], paper });
+    if (paper.pdfUrl) {
+      await sibImportPdf(entry, paper, match.item);
+    } else {
+      const pdfs = await getPdfAttachments(match.item);
+      sib.lastInfo.set(entry.key, { item: match.item, pdfs, paper });
+      sib.state.set(entry.key, pdfs.length ? 'ok' : 'nopdf');
+      sibApplyState(entry, sib.state.get(entry.key));
+      sibRemoveProgressToast();
+      sibToast(pdfs.length ? '✓ In Zotero' : 'Saved to Zotero (no PDF link found)', pdfs.length ? 'ok' : 'info');
+    }
+  }
+
+  async function sibImportPdf(entry, paper, item) {
+    let parent = item || sib.lastInfo.get(entry.key)?.item;
+    if (!parent) {
+      const match = paper.arxivId
+        ? await findZoteroItemByArxivId(paper.arxivId, paper.title)
+        : await findZoteroItemByText({ title: paper.title, doi: paper.doi });
+      if (match.status !== 'found') throw new Error('Zotero item not found');
+      parent = match.item;
+    }
+    if (!paper.pdfUrl) throw new Error('No PDF URL available for this paper');
+
+    sibProgressToast('Downloading PDF…');
+    try {
+      await downloadPdfToExistingItem(parent, {
+        pdfUrl: paper.pdfUrl,
+        filename: sibPdfFilename(paper),
+        onProgress: (event) => {
+          if (event.stage === 'importing') {
+            sibProgressToast('Writing PDF to Zotero…', true, 100);
+            return;
+          }
+          if (event.lengthComputable && event.total > 0) {
+            const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+            const loadedMb = (event.loaded / 1048576).toFixed(1);
+            const totalMb = (event.total / 1048576).toFixed(1);
+            sibProgressToast(`Downloading PDF… ${percent}% · ${loadedMb}/${totalMb} MB`, false, percent);
+          } else if (event.loaded) {
+            sibProgressToast(`Downloading PDF… ${(event.loaded / 1048576).toFixed(1)} MB`);
+          }
+        },
+      });
+      let pdfs = [];
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await delay(600);
+        pdfs = await getPdfAttachments(parent);
+        if (pdfs.length) break;
+      }
+      sib.lastInfo.set(entry.key, { item: parent, pdfs, paper });
+      sib.state.set(entry.key, pdfs.length ? 'ok' : 'nopdf');
+      sibApplyState(entry, sib.state.get(entry.key));
+      sibProgressToast(pdfs.length ? '✓ In Zotero · PDF imported' : 'PDF imported · refresh status', true, pdfs.length ? 100 : null);
+      setTimeout(sibRemoveProgressToast, pdfs.length ? 4000 : 8000);
+    } catch (error) {
+      sibRemoveProgressToast();
+      throw error;
+    }
+  }
+
+  async function sibHandleClick(entry) {
+    if (sib.busy.has(entry.key)) return;
+    const previous = sib.state.get(entry.key) ?? 'unknown';
+    sib.busy.add(entry.key);
+    sibApplyState(entry, 'busy');
+    try {
+      const paper = await sibResolvePaper(entry);
+      if (!paper) {
+        sibToast('Could not read this paper', 'warn');
+        return;
+      }
+
+      if (previous === 'unknown') {
+        const match = paper.arxivId
+          ? await findZoteroItemByArxivId(paper.arxivId, paper.title)
+          : await findZoteroItemByText({ title: paper.title, doi: paper.doi });
+        if (match.status === 'ambiguous') {
+          sibToast('Multiple Zotero matches · not opened', 'warn');
+          return;
+        }
+        if (match.status === 'found') {
+          const pdfs = await getPdfAttachments(match.item);
+          sib.lastInfo.set(entry.key, { item: match.item, pdfs, paper });
+          sib.state.set(entry.key, pdfs.length ? 'ok' : 'nopdf');
+          if (pdfs.length) {
+            sibToast('✓ In Zotero · opening PDF', 'ok');
+            openPdfInZotero(pdfs[0]);
+          } else {
+            sibToast('In Zotero · no PDF — click again to download', 'info', 6000);
+          }
+          return;
+        }
+        sib.lastInfo.set(entry.key, { paper });
+        sib.state.set(entry.key, 'missing');
+        sibToast('Not in Zotero — click again to add', 'info', 6000);
+        return;
+      }
+
+      if (previous === 'missing') {
+        await sibAddToZotero(entry, paper);
+        return;
+      }
+      if (previous === 'nopdf') {
+        await sibImportPdf(entry, paper);
+        return;
+      }
+      if (previous === 'ok') {
+        const info = sib.lastInfo.get(entry.key);
+        let pdfs = info?.pdfs || [];
+        if (info?.item) pdfs = await getPdfAttachments(info.item);
+        if (pdfs.length) {
+          sibToast('Opening in Zotero…', 'info', 2000);
+          openPdfInZotero(pdfs[0]);
+          return;
+        }
+        sib.state.set(entry.key, 'nopdf');
+        sibToast('PDF no longer available — click to re-download', 'warn', 6000);
+      }
+    } catch (error) {
+      console.error('[SIB Zotero] Action failed:', error);
+      if (error?.offline) {
+        sibToast('Zotero connection unavailable', 'warn', 8000, { label: 'Start Zotero', onClick: sibStartZotero });
+      } else if (error?.status === 403) {
+        sibToast('Zotero local API disabled', 'warn');
+      } else {
+        const detail = String(error?.message || error || 'Unknown error').replace(/\s+/g, ' ').slice(0, 160);
+        sibToast(detail, 'warn', 8000);
+      }
+    } finally {
+      sib.busy.delete(entry.key);
+      sibApplyState(entry, sib.state.get(entry.key) ?? previous);
+    }
+  }
+
+  function sibStartZotero() {
+    sibToast('Starting Zotero…', 'info', 2500);
+    invokeZotero({ userInitiated: true });
+    void (async () => {
+      const deadline = Date.now() + CONFIG.startupWaitMs;
+      while (Date.now() < deadline) {
+        await delay(1000);
+        if (await zoteroIsReachable()) {
+          sibToast('Zotero is running', 'ok');
+          sibRetestUnknownCards();
+          return;
+        }
+      }
+      sibToast('Zotero is still unreachable', 'warn');
+    })();
+  }
+
+  // ---------- Scholar Inbox auto-check ----------
+
+  function sibQueueAutoCheck(entry) {
+    if (sib.state.has(entry.key) || sib.autoQueue.has(entry.key) || sib.busy.has(entry.key)) return;
+    sib.autoQueue.add(entry.key);
+    void sibRunAutoQueue();
+  }
+
+  function sibRetestUnknownCards() {
+    if (Date.now() < sib.autoCheckPausedUntil) return;
+    for (const entry of sib.cards.values()) {
+      if (!entry.btn.isConnected) continue;
+      if (sib.state.has(entry.key) || sib.autoQueue.has(entry.key)) continue;
+      if ((sib.autoAttempts.get(entry.key) || 0) >= 2) continue;
+      sibQueueAutoCheck(entry);
+    }
+  }
+
+  async function sibRunAutoQueue() {
+    if (sib.autoRunning) return;
+    sib.autoRunning = true;
+    try {
+      while (sib.autoQueue.size > 0) {
+        if (Date.now() < sib.autoCheckPausedUntil) {
+          // Zotero is offline; keep the queue and retry after the cooldown.
+          break;
+        }
+        const key = sib.autoQueue.values().next().value;
+        sib.autoQueue.delete(key);
+        const entry = sib.cards.get(key);
+        if (!entry || !entry.btn.isConnected) continue;
+        if (sib.state.has(entry.key)) continue;
+
+        try {
+          const paper = await sibResolvePaper(entry);
+          if (paper && (paper.arxivId || paper.doi || paper.title)) {
+            const match = paper.arxivId
+              ? await findZoteroItemByArxivId(paper.arxivId, paper.title)
+              : await findZoteroItemByText({ title: paper.title, doi: paper.doi });
+            if (match.status === 'found') {
+              const pdfs = await getPdfAttachments(match.item);
+              sib.lastInfo.set(entry.key, { item: match.item, pdfs, paper });
+              sib.state.set(entry.key, pdfs.length ? 'ok' : 'nopdf');
+              sibApplyState(entry, sib.state.get(entry.key));
+            } else if (match.status === 'missing') {
+              sib.state.set(entry.key, 'missing');
+              sibApplyState(entry, 'missing');
+            }
+            // 'ambiguous' stays unknown on purpose.
+            continue;
+          }
+        } catch (error) {
+          if (error?.offline) {
+            sib.autoQueue.add(key);
+            sib.autoCheckPausedUntil = Date.now() + 60000;
+            log('SIB auto-check paused: Zotero offline');
+            setTimeout(sibRetestUnknownCards, 60000);
+            break;
+          }
+          log('SIB auto-check skipped:', error?.message);
+          continue;
+        }
+
+        // Not resolvable yet (digest rows still loading). Retry a couple of times.
+        const attempts = sib.autoAttempts.get(key) || 0;
+        if (attempts < 2) {
+          sib.autoAttempts.set(key, attempts + 1);
+          sib.autoQueue.add(key);
+          await delay(2500);
+        }
+      }
+    } finally {
+      sib.autoRunning = false;
+    }
+  }
+
+  // ---------- Scholar Inbox toasts ----------
+
+  function sibEnsureToastWrap() {
+    let wrap = document.getElementById('azb-toast-wrap');
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = 'azb-toast-wrap';
+      wrap.setAttribute('role', 'status');
+      wrap.setAttribute('aria-live', 'polite');
+      document.body.appendChild(wrap);
+    }
+    return wrap;
+  }
+
+  function sibToast(message, tone = 'info', ms, action) {
+    sibEnsureStyles();
+    const wrap = sibEnsureToastWrap();
+    const el = document.createElement('div');
+    el.className = `azb-toast azb-toast-${tone}`;
+    const text = document.createElement('span');
+    text.className = 'azb-toast-text';
+    text.textContent = message;
+    el.appendChild(text);
+    if (action) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'azb-toast-action';
+      btn.textContent = action.label;
+      btn.addEventListener('click', () => {
+        el.remove();
+        action.onClick();
+      });
+      el.appendChild(btn);
+    }
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'azb-toast-close';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.textContent = '✕';
+    close.addEventListener('click', () => el.remove());
+    el.appendChild(close);
+    wrap.appendChild(el);
+    while (wrap.children.length > 5) wrap.firstElementChild.remove();
+    const ttl = tone === 'warn' ? 8000 : (ms ?? 4500);
+    setTimeout(() => {
+      el.classList.add('azb-toast-out');
+      setTimeout(() => el.remove(), 300);
+    }, ttl);
+  }
+
+  function sibProgressToast(message, done = false, percent = null) {
+    sibEnsureStyles();
+    const wrap = sibEnsureToastWrap();
+    if (!sib.progressEl || !sib.progressEl.isConnected) {
+      sib.progressEl = document.createElement('div');
+      sib.progressEl.className = 'azb-toast azb-toast-progress';
+      wrap.appendChild(sib.progressEl);
+    }
+    const el = sib.progressEl;
+    el.innerHTML = '';
+    el.classList.toggle('azb-toast-ok', Boolean(done));
+    const text = document.createElement('span');
+    text.className = 'azb-toast-text';
+    text.textContent = message;
+    el.appendChild(text);
+    if (percent !== null && Number.isFinite(percent)) {
+      const bar = document.createElement('div');
+      bar.className = 'azb-toast-bar';
+      const fill = document.createElement('div');
+      fill.className = 'azb-toast-bar-fill';
+      fill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
+      bar.appendChild(fill);
+      el.appendChild(bar);
+    }
+    return el;
+  }
+
+  function sibRemoveProgressToast() {
+    sib.progressEl?.remove();
+    sib.progressEl = null;
+  }
+
+  async function sibSameOriginDownload(url, onProgress) {
+    const response = await fetch(url, { method: 'GET', credentials: 'same-origin', redirect: 'follow' });
+    if (!response.ok) {
+      const error = new Error(`Scholar Inbox HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
+    const total = Number(response.headers.get('Content-Length') || 0);
+    const chunks = [];
+    let loaded = 0;
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          onProgress?.({ loaded, total, lengthComputable: total > 0 });
+        }
+      }
+    } else {
+      const buffer = await response.arrayBuffer();
+      chunks.push(new Uint8Array(buffer));
+      loaded = buffer.byteLength;
+    }
+    const buffer = new Uint8Array(loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      buffer.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return buffer;
+  }
+
+  // ---------- Entry point ----------
+
   function main() {
     const arxivId = getArxivId();
-    if (!arxivId) return;
-    checkZotero(createUi(), arxivId);
+    if (arxivId) {
+      checkZotero(createUi(), arxivId);
+      return;
+    }
+    if (SIB.hosts.has(location.hostname)) sibWatchPathname();
   }
 
   main();

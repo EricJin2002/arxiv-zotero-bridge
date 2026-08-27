@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         arXiv ↔ Zotero Bridge
 // @namespace    https://arxiv.org/
-// @version      0.7.1
+// @version      0.7.2
 // @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment. Adds a Zotero action to Scholar Inbox digest paper cards.
 // @author       EricJin2002
 // @icon         https://arxiv.org/static/browse/0.3.4/images/icons/apple-touch-icon.png
@@ -1028,8 +1028,11 @@
     pageMeta: null,
     pagesFetched: 0,
     rowsInFlight: null,
+    rowsDateKey: '',
+    rowsGen: 0,
     indexAligned: null,
     cards: new Map(),
+    itemsByEl: new Map(), // injected item element -> entry
     state: new Map(),
     lastInfo: new Map(),
     busy: new Set(),
@@ -1040,12 +1043,23 @@
     progressEl: null,
   };
 
+  // Short labels: the options column is narrow, and the app's own
+  // overflow logic reacts to label width, so keep these compact.
+  // Descriptive text goes to aria-label instead.
   const SIB_STATE_LABELS = {
     unknown: 'Zotero',
     busy: 'Zotero…',
-    missing: 'Add to Zotero',
-    nopdf: 'In Zotero · No PDF',
+    missing: 'Add',
+    nopdf: 'No PDF',
     ok: 'In Zotero',
+  };
+
+  const SIB_STATE_ARIA = {
+    unknown: 'Zotero: check status',
+    busy: 'Zotero: working…',
+    missing: 'Not in Zotero — click to add',
+    nopdf: 'In Zotero without PDF — click to download PDF',
+    ok: 'In Zotero — click to open PDF',
   };
 
   // The circular Z badge, colored by state via CSS `color` + currentColor.
@@ -1108,9 +1122,22 @@
       [data-azb='1'][data-state='ok'] .azb-badge,
       [data-azb='1'][data-state='nopdf'] .azb-badge { color: var(--azb-green); }
       [data-azb='1'][data-state='missing'] .azb-badge { color: var(--azb-red); }
-      [data-azb='1'][data-state='ok'] .MuiListItemText-primary,
-      [data-azb='1'][data-state='nopdf'] .MuiListItemText-primary { color: var(--azb-green) !important; }
-      [data-azb='1'][data-state='missing'] .MuiListItemText-primary { color: var(--azb-red) !important; }
+      /* The label deliberately does NOT use the .MuiListItemText-primary
+         class: the app's menu overflow probe (Vo) hides ALL menu text when
+         any .MuiListItemText-primary overflows, so our label must stay
+         outside that selector. Styling mirrors the app's label. */
+      [data-azb='1'] .azb-label {
+        font-size: 0.875rem;
+        line-height: 1.43;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--azb-neutral);
+        transition: color .15s ease;
+      }
+      [data-azb='1'][data-state='ok'] .azb-label,
+      [data-azb='1'][data-state='nopdf'] .azb-label { color: var(--azb-green) !important; }
+      [data-azb='1'][data-state='missing'] .azb-label { color: var(--azb-red) !important; }
       [data-azb='1'][data-state='busy'] { opacity: .65; }
       [data-azb='1'][data-state='busy'] .MuiListItemButton-root { cursor: progress; }
       /* Minimal fallback layout if the app markup ever changes. */
@@ -1221,7 +1248,7 @@
     sibEnsureStyles();
     if (!sib.observer) {
       sib.observer = new MutationObserver(() => sibProcessCardsDebounced());
-      sib.observer.observe(document.body, { childList: true, subtree: true });
+      sib.observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
     sibProcessCards();
   }
@@ -1271,15 +1298,43 @@
   function sibProcessCards() {
     if (location.pathname !== SIB.digestPath) return;
     for (const { cardRoot, menu, index } of sibCollectCards()) {
-      if (menu.querySelector('[data-azb="1"]')) continue;
-      sibInjectButton(cardRoot, menu, index);
+      const existing = menu.querySelector('[data-azb="1"]');
+      if (!existing) {
+        sibInjectButton(cardRoot, menu, index);
+        continue;
+      }
+      const entry = sib.itemsByEl.get(existing);
+      if (!entry) continue;
+      const fp = sibPaperFingerprint(cardRoot);
+      if (entry.fp === fp && entry.index === index) continue;
+      // The paper on this card changed (digest flip / list reorder):
+      // drop the stale state and re-check against the new paper.
+      const oldKey = entry.key;
+      sib.cards.delete(oldKey);
+      sib.state.delete(oldKey);
+      sib.lastInfo.delete(oldKey);
+      entry.fp = fp;
+      entry.index = index;
+      entry.key = sibCardKey(cardRoot, fp);
+      sib.cards.set(entry.key, entry);
+      log('SIB card paper changed — rechecking', entry.key);
+      sibApplyState(entry, 'unknown');
+      sibQueueAutoCheck(entry);
     }
   }
 
-  function sibCardKey(cardRoot) {
-    if (cardRoot.id) return cardRoot.id;
-    const title = cardRoot.querySelector('h3')?.textContent || '';
-    return `t:${normalizeText(title)}`;
+  // The card DOM id (paper-<i>-…) is stable across digest flips, so the
+  // key must also carry a fingerprint of the paper actually on the card.
+  // When the digest changes, the fingerprint changes, the state maps
+  // miss, and the card is re-checked against the new paper.
+  function sibPaperFingerprint(cardRoot) {
+    const dom = sibDomData(cardRoot);
+    return `${normalizeText(dom.title)}|${normalizeText(dom.url || '')}`;
+  }
+
+  function sibCardKey(cardRoot, fp) {
+    if (cardRoot.id) return `${cardRoot.id}#${fp}`;
+    return `t:${fp}`;
   }
 
   // The "More" overflow row exists in two shapes: mobile wraps an
@@ -1321,14 +1376,17 @@
       const icon = btn.querySelector('.MuiIcon-root, .MuiSvgIcon-root, .MaterialIcons, .MaterialSymbolsOutlined');
       if (icon) icon.replaceWith(sibMakeBadge());
       textEl = btn.querySelector('.MuiListItemText-primary');
-      if (!textEl) {
+      if (textEl) {
+        // Drop the probed class (see .azb-label CSS note) and the app's
+        // emotion styles; our own CSS fully styles the label.
+        textEl.className = 'azb-label';
+      } else {
         const textRoot = document.createElement('span');
         textRoot.className = 'MuiListItemText-root';
         textRoot.style.flex = '1';
         textRoot.style.overflow = 'hidden';
         textEl = document.createElement('span');
-        textEl.className = 'MuiTypography-root MuiListItemText-primary';
-        textEl.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        textEl.className = 'azb-label';
         textRoot.appendChild(textEl);
         btn.appendChild(textRoot);
       }
@@ -1347,8 +1405,7 @@
       textRoot.className = 'MuiListItemText-root';
       textRoot.style.cssText = 'flex:1;overflow:hidden;';
       textEl = document.createElement('span');
-      textEl.className = 'MuiTypography-root MuiListItemText-primary';
-      textEl.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      textEl.className = 'azb-label';
       textRoot.appendChild(textEl);
       btn.append(iconBox, textRoot);
       item.appendChild(btn);
@@ -1364,9 +1421,11 @@
     if (overflowItem && overflowItem.parentNode === menu && !overflowItem.contains(item)) menu.insertBefore(item, overflowItem);
     else menu.appendChild(item);
 
-    const key = sibCardKey(cardRoot);
-    const entry = { cardRoot, menu, item, btn, textEl, index, key };
+    const fp = sibPaperFingerprint(cardRoot);
+    const key = sibCardKey(cardRoot, fp);
+    const entry = { cardRoot, menu, item, btn, textEl, index, key, fp };
     sib.cards.set(key, entry);
+    sib.itemsByEl.set(item, entry);
     sibApplyState(entry, sib.state.get(key) ?? 'unknown');
     btn.addEventListener('click', (event) => {
       event.preventDefault();
@@ -1381,7 +1440,7 @@
     entry.item.dataset.state = state;
     const label = SIB_STATE_LABELS[state] || 'Zotero';
     if (entry.textEl) entry.textEl.textContent = label;
-    entry.btn.setAttribute('aria-label', label);
+    entry.btn.setAttribute('aria-label', SIB_STATE_ARIA[state] || label);
   }
 
   function sibSetState(entry, state, info) {
@@ -1416,15 +1475,59 @@
     return `${mm}-${dd}-${date.getUTCFullYear()}`;
   }
 
+  const SIB_MONTHS = {
+    JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
+    JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12',
+  };
+
+  // The "Select date range" button in the digest header is the app's
+  // source of truth for which digest is on screen. Its text is either
+  // "20 AUG 2026" (single date) or "19 AUG 2026–20 AUG 2026" (custom
+  // range). We re-encode it in the exact parameter format the app's own
+  // prev/next handlers use: date=MM-DD-YYYY or from=&to=.
+  function sibDigestDateKey() {
+    try {
+      const btn = document.querySelector('button[aria-label="Select date range"]');
+      if (!btn) return '';
+      const dates = [];
+      for (const m of (btn.textContent || '').matchAll(/(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/g)) {
+        const mm = SIB_MONTHS[m[2].toUpperCase()];
+        if (!mm) return '';
+        dates.push(`${mm}-${String(Number(m[1])).padStart(2, '0')}-${m[3]}`);
+      }
+      if (dates.length === 1) return `date=${dates[0]}`;
+      if (dates.length === 2) return `from=${dates[0]}&to=${dates[1]}`;
+      return '';
+    } catch (_error) {
+      return '';
+    }
+  }
+
+  // Called before every rows fetch. When the visible digest changes
+  // (Previous/Next Digest click, date picker), the cached rows are
+  // invalidated; a stale in-flight response is dropped via the
+  // generation counter.
+  function sibSyncDigestDate() {
+    const key = sibDigestDateKey();
+    if (key === sib.rowsDateKey) return;
+    sib.rowsDateKey = key;
+    sib.rowsGen += 1;
+    if (sib.rows.length || sib.pagesFetched) {
+      log('SIB digest changed — refetching rows', key || '(current)');
+      sib.rows = [];
+      sib.rowsInFlight = null;
+      sib.titleMapCache = null;
+      sib.pageMeta = null;
+      sib.pagesFetched = 0;
+      sib.indexAligned = null;
+    }
+  }
+
   function sibDigestPagePath(page) {
     const params = new URLSearchParams();
     params.set('p', String(page));
-    const meta = sib.pageMeta;
-    if (meta?.custom) {
-      if (meta.from) params.set('from', meta.from);
-      if (meta.to) params.set('to', meta.to);
-    } else if (meta?.date) {
-      params.set('date', meta.date);
+    if (sib.rowsDateKey) {
+      for (const [name, value] of new URLSearchParams(sib.rowsDateKey)) params.set(name, value);
     }
     return `/?${params.toString()}`;
   }
@@ -1482,9 +1585,12 @@
   }
 
   async function sibEnsureRows() {
+    sibSyncDigestDate();
     if (!sib.rowsInFlight) {
+      const gen = sib.rowsGen;
       sib.rowsInFlight = sibFetchJson(sibDigestPagePath(0))
         .then((data) => {
+          if (gen !== sib.rowsGen) return []; // digest changed while in flight
           sib.rows = Array.isArray(data.digest_df) ? data.digest_df : [];
           sib.titleMapCache = null;
           sib.pageMeta = sibDigestMeta(data);
@@ -1497,7 +1603,7 @@
           return [];
         })
         .finally(() => {
-          sib.rowsInFlight = null;
+          if (gen === sib.rowsGen) sib.rowsInFlight = null;
           sibRetestUnknownCards();
         });
     }

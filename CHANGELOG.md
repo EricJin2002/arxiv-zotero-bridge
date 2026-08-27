@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.2] - 2026-08-27
+
+- Fixed a bug where the Scholar Inbox options bar (Bookmark, arXiv, PDF, …) would collectively lose its labels and show only centered icons. The app hides all menu text when any label overflows its column; the long "Add to Zotero" label triggered that. The Zotero label now uses its own class outside the app's overflow probe, so it can no longer hide the other items' text.
+- Shortened the Zotero labels to fit the narrow column: `In Zotero` / `No PDF` / `Add` (green / green / red). The full description is still exposed via `aria-label`.
+- Fixed digest navigation: clicking **Previous Digest** / **Next Digest** (or the date picker) now refreshes the Zotero state. The script tracks the digest date shown in the header, re-fetches the paper list with the same `date`/`from`/`to` parameters the app uses, and keys each card's state by the paper (title + URL) — so changed cards are re-checked while papers that appear in multiple digests keep their state.
+
 ## [0.7.1] - 2026-08-27
 
 - Redesigned the Scholar Inbox digest button to match the look of the app's own options bar (Bookmark, arXiv, PDF, …). It is now a full menu row — a circular **Z** icon on the left and a status label on the right — cloned from the app's `NavigationItemButton`, so it inherits the same MUI layout, sizing, and hover behavior.

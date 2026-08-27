@@ -66,9 +66,13 @@ Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost`、`arxi
 | --- | --- | --- |
 | 检查中 | `Zotero…`（变淡） | 处理中，可忽略。 |
 | 已在 Zotero · 有 PDF | `In Zotero`（绿） | 在 Zotero 中打开原有 PDF。 |
-| 已在 Zotero · 无 PDF | `In Zotero · No PDF`（绿） | 将 PDF 下载到已有 item。 |
-| 不在 Zotero | `Add to Zotero`（红） | 把论文加入 Zotero（元数据 + 可能的 PDF）。 |
+| 已在 Zotero · 无 PDF | `No PDF`（绿） | 将 PDF 下载到已有 item。 |
+| 不在 Zotero | `Add`（红） | 把论文加入 Zotero（元数据 + 可能的 PDF）。 |
 | 未知 | `Zotero`（中性色） | 点击检查 Zotero。 |
+
+文字刻意保持简短以适配窄选项栏（完整描述通过 `aria-label` 暴露给屏幕阅读器）。
+
+切换 digest 同样有效：脚本会跟踪头部日期按钮显示的 digest 日期，并用 App 自身使用的 `date`/`from`/`to` 参数重新拉取论文列表。每张卡片的 Zotero 状态以论文本身（标题 + URL）为键，因此点击 **Previous Digest** / **Next Digest** 时会重新检查发生变化的卡片，而保留同时出现在多个 digest 中的论文的状态。
 
 行为说明：
 

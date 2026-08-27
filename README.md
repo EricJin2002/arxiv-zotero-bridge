@@ -66,9 +66,13 @@ On `www.scholar-inbox.com/digest`, the script watches the **Relevant Papers** li
 | --- | --- | --- |
 | Checking | `Zotero…` (dimmed) | Working; safe to ignore. |
 | In Zotero · has PDF | `In Zotero` (green) | Open the existing PDF in Zotero. |
-| In Zotero · no PDF | `In Zotero · No PDF` (green) | Download the PDF into the existing item. |
-| Not in Zotero | `Add to Zotero` (red) | Add the paper to Zotero (metadata + PDF when possible). |
+| In Zotero · no PDF | `No PDF` (green) | Download the PDF into the existing item. |
+| Not in Zotero | `Add` (red) | Add the paper to Zotero (metadata + PDF when possible). |
 | Unknown | `Zotero` (neutral) | Click to check Zotero. |
+
+Labels are kept short to fit the narrow options column (the descriptive version is exposed via `aria-label`).
+
+Switching digests works: the script tracks the digest date shown in the header's date button and re-fetches the paper list with the same `date`/`from`/`to` parameters the app itself uses. Each card's Zotero state is keyed by the paper (title + URL), so clicking **Previous Digest** / **Next Digest** re-checks the cards that changed and keeps the state of papers that appear in multiple digests.
 
 Behavior notes:
 

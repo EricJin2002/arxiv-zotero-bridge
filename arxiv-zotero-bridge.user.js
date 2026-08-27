@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         arXiv ↔ Zotero Bridge
 // @namespace    https://arxiv.org/
-// @version      0.7.0
+// @version      0.7.1
 // @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment. Adds a Zotero action to Scholar Inbox digest paper cards.
 // @author       EricJin2002
 // @icon         https://arxiv.org/static/browse/0.3.4/images/icons/apple-touch-icon.png
@@ -1040,15 +1040,52 @@
     progressEl: null,
   };
 
-  const SIB_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="11" fill="#b31b1b"></circle><text x="12" y="16.3" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12.5" font-weight="700" fill="#fff">Z</text></svg>';
-
-  const SIB_STATE_TITLES = {
-    unknown: 'Zotero: check status',
-    busy: 'Zotero: working…',
-    missing: 'Zotero: not in library — click to add',
-    nopdf: 'Zotero: in library, no PDF — click to download PDF',
-    ok: 'Zotero: in library — click to open PDF',
+  const SIB_STATE_LABELS = {
+    unknown: 'Zotero',
+    busy: 'Zotero…',
+    missing: 'Add to Zotero',
+    nopdf: 'In Zotero · No PDF',
+    ok: 'In Zotero',
   };
+
+  // The circular Z badge, colored by state via CSS `color` + currentColor.
+  function sibMakeBadge() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.classList.add('azb-badge');
+    const circle = document.createElementNS(NS, 'circle');
+    circle.setAttribute('cx', '12');
+    circle.setAttribute('cy', '12');
+    circle.setAttribute('r', '11');
+    circle.setAttribute('fill', 'currentColor');
+    const label = document.createElementNS(NS, 'text');
+    label.setAttribute('x', '12');
+    label.setAttribute('y', '16.3');
+    label.setAttribute('text-anchor', 'middle');
+    label.setAttribute('font-family', 'Arial, Helvetica, sans-serif');
+    label.setAttribute('font-size', '12.5');
+    label.setAttribute('font-weight', '700');
+    label.setAttribute('fill', '#fff');
+    label.textContent = 'Z';
+    svg.append(circle, label);
+    return svg;
+  }
+
+  // The app follows the system theme by default and can be overridden in
+  // localStorage (set by the page's inline script before React mounts).
+  function sibThemeColors() {
+    let dark = Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    try {
+      const mode = localStorage.getItem('scholar-inbox-theme-mode');
+      if (mode === 'dark') dark = true;
+      else if (mode === 'light') dark = false;
+    } catch (_error) { /* storage unavailable */ }
+    return dark
+      ? { green: '#6cc585', red: '#e2695c', neutral: '#9a938b' }
+      : { green: '#1f7a3a', red: '#b31b1b', neutral: '#6f6a64' };
+  }
 
   const SIB_STYLE_ID = 'azb-sib-style';
 
@@ -1057,50 +1094,43 @@
     const style = document.createElement('style');
     style.id = SIB_STYLE_ID;
     style.textContent = `
-      .azb-btn {
-        position: relative;
+      /* Zotero row inside the card options bar. The row itself is a clone
+         of the app's NavigationItemButton (same MUI + emotion classes), so
+         only the badge, the state colors, and the busy state need CSS. */
+      [data-azb='1'] { --azb-green: #1f7a3a; --azb-red: #b31b1b; --azb-neutral: #6f6a64; }
+      [data-azb='1'] .azb-badge {
+        width: 26px;
+        height: 26px;
+        display: block;
+        color: var(--azb-neutral);
+        transition: color .15s ease;
+      }
+      [data-azb='1'][data-state='ok'] .azb-badge,
+      [data-azb='1'][data-state='nopdf'] .azb-badge { color: var(--azb-green); }
+      [data-azb='1'][data-state='missing'] .azb-badge { color: var(--azb-red); }
+      [data-azb='1'][data-state='ok'] .MuiListItemText-primary,
+      [data-azb='1'][data-state='nopdf'] .MuiListItemText-primary { color: var(--azb-green) !important; }
+      [data-azb='1'][data-state='missing'] .MuiListItemText-primary { color: var(--azb-red) !important; }
+      [data-azb='1'][data-state='busy'] { opacity: .65; }
+      [data-azb='1'][data-state='busy'] .MuiListItemButton-root { cursor: progress; }
+      /* Minimal fallback layout if the app markup ever changes. */
+      .azb-fallback-item { display: flex; align-items: center; width: 100%; }
+      .azb-fallback-btn {
         display: flex;
         align-items: center;
-        justify-content: center;
         width: 100%;
-        min-height: 36px;
-        padding: 6px;
+        height: 48px;
+        padding: 8px;
         border: 0;
-        border-radius: 8px;
+        border-radius: 0;
         background: transparent;
         cursor: pointer;
+        color: inherit;
+        font: inherit;
+        text-align: left;
         -webkit-tap-highlight-color: transparent;
       }
-      .azb-btn:hover { background: rgba(127, 127, 127, .16); }
-      .azb-btn:focus-visible { outline: 2px solid #4a90d9; outline-offset: -2px; }
-      .azb-btn svg { width: 22px; height: 22px; display: block; }
-      .azb-btn::after {
-        content: '';
-        position: absolute;
-        top: 5px;
-        right: 7px;
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: transparent;
-        box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .8);
-      }
-      .azb-btn[data-state='missing']::after { background: #c0392b; }
-      .azb-btn[data-state='nopdf']::after { background: #d99a2b; }
-      .azb-btn[data-state='ok']::after { background: #2e9e44; }
-      .azb-btn[data-state='busy']::after { display: none; }
-      .azb-btn[data-state='busy'] { cursor: progress; }
-      .azb-btn[data-state='busy'] svg { opacity: .45; }
-      .azb-btn[data-state='busy']::before {
-        content: '';
-        position: absolute;
-        inset: 4px;
-        border-radius: 50%;
-        border: 2px solid transparent;
-        border-top-color: #b31b1b;
-        animation: azb-spin .8s linear infinite;
-      }
-      @keyframes azb-spin { to { transform: rotate(360deg); } }
+      .azb-fallback-btn:focus-visible { outline: 2px solid #4a90d9; outline-offset: -2px; }
       #azb-toast-wrap {
         position: fixed;
         right: 16px;
@@ -1252,28 +1282,90 @@
     return `t:${normalizeText(title)}`;
   }
 
+  // The "More" overflow row exists in two shapes: mobile wraps an
+  // <button aria-label="more options">, desktop uses a NavigationItemButton
+  // with the "apps" icon. Locate its ListItem wrapper either way.
+  function sibOverflowItem(menu) {
+    const byLabel = menu.querySelector('[aria-label="more options"]');
+    if (byLabel) return byLabel.closest('.MuiListItem-root');
+    return Array.from(menu.children).find((child) => {
+      const icon = child.querySelector('.MuiIcon-root, .MaterialIcons, .MaterialSymbolsOutlined');
+      return Boolean(icon && icon.textContent.trim() === 'apps');
+    }) || null;
+  }
+
+  // Builds the Zotero row as a clone of one of the app's own menu items
+  // (NavigationItemButton: icon on the left, label on the right), so it
+  // inherits exactly the same MUI + emotion classes and layout as
+  // Bookmark / arXiv / PDF & Co. Only the icon and the label text are
+  // swapped, and the colors follow the Zotero state.
   function sibInjectButton(cardRoot, menu, index) {
     const proto = Array.from(menu.children)
-      .find((node) => /MuiListItem-root/.test(node.className || ''))
+      .find((node) => node.querySelector && node.querySelector('.MuiListItemText-primary'))
+      || Array.from(menu.children)
+        .find((node) => /MuiListItem-root/.test(node.className || ''))
       || menu.firstElementChild;
-    const item = proto ? proto.cloneNode(false) : document.createElement('div');
-    if (!proto) item.className = 'MuiListItem-root';
+
+    let item;
+    let btn;
+    let textEl;
+
+    if (proto) {
+      item = proto.cloneNode(true);
+      btn = item.querySelector('.MuiListItemButton-root') || item.querySelector('a, button') || item;
+      if (btn.tagName === 'A') {
+        btn.removeAttribute('href');
+        btn.removeAttribute('target');
+        btn.removeAttribute('rel');
+      }
+      const icon = btn.querySelector('.MuiIcon-root, .MuiSvgIcon-root, .MaterialIcons, .MaterialSymbolsOutlined');
+      if (icon) icon.replaceWith(sibMakeBadge());
+      textEl = btn.querySelector('.MuiListItemText-primary');
+      if (!textEl) {
+        const textRoot = document.createElement('span');
+        textRoot.className = 'MuiListItemText-root';
+        textRoot.style.flex = '1';
+        textRoot.style.overflow = 'hidden';
+        textEl = document.createElement('span');
+        textEl.className = 'MuiTypography-root MuiListItemText-primary';
+        textEl.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        textRoot.appendChild(textEl);
+        btn.appendChild(textRoot);
+      }
+    } else {
+      // Fallback if the app markup ever changes beyond recognition.
+      item = document.createElement('div');
+      item.className = 'MuiListItem-root azb-fallback-item';
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'MuiButtonBase-root MuiListItemButton-root azb-fallback-btn';
+      const iconBox = document.createElement('span');
+      iconBox.className = 'MuiListItemIcon-root';
+      iconBox.style.cssText = 'display:flex;align-items:center;justify-content:center;min-width:45px;';
+      iconBox.appendChild(sibMakeBadge());
+      const textRoot = document.createElement('span');
+      textRoot.className = 'MuiListItemText-root';
+      textRoot.style.cssText = 'flex:1;overflow:hidden;';
+      textEl = document.createElement('span');
+      textEl.className = 'MuiTypography-root MuiListItemText-primary';
+      textEl.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      textRoot.appendChild(textEl);
+      btn.append(iconBox, textRoot);
+      item.appendChild(btn);
+    }
+
+    const colors = sibThemeColors();
     item.setAttribute('data-azb', '1');
+    item.style.setProperty('--azb-green', colors.green);
+    item.style.setProperty('--azb-red', colors.red);
+    item.style.setProperty('--azb-neutral', colors.neutral);
 
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'azb-btn';
-    btn.dataset.state = 'unknown';
-    btn.innerHTML = SIB_ICON_SVG;
-    item.appendChild(btn);
-
-    const overflowButton = menu.querySelector('[aria-label="more options"]');
-    const overflowItem = overflowButton ? overflowButton.closest('.MuiListItem-root') : null;
-    if (overflowItem && !overflowItem.contains(item)) menu.insertBefore(item, overflowItem);
+    const overflowItem = sibOverflowItem(menu);
+    if (overflowItem && overflowItem.parentNode === menu && !overflowItem.contains(item)) menu.insertBefore(item, overflowItem);
     else menu.appendChild(item);
 
     const key = sibCardKey(cardRoot);
-    const entry = { cardRoot, menu, btn, index, key };
+    const entry = { cardRoot, menu, item, btn, textEl, index, key };
     sib.cards.set(key, entry);
     sibApplyState(entry, sib.state.get(key) ?? 'unknown');
     btn.addEventListener('click', (event) => {
@@ -1282,14 +1374,14 @@
       void sibHandleClick(entry);
     });
     sibQueueAutoCheck(entry);
-    log('SIB injected Zotero button', key);
+    log('SIB injected Zotero row', key);
   }
 
   function sibApplyState(entry, state) {
-    entry.btn.dataset.state = state;
-    const title = SIB_STATE_TITLES[state] || 'Zotero';
-    entry.btn.title = title;
-    entry.btn.setAttribute('aria-label', title);
+    entry.item.dataset.state = state;
+    const label = SIB_STATE_LABELS[state] || 'Zotero';
+    if (entry.textEl) entry.textEl.textContent = label;
+    entry.btn.setAttribute('aria-label', label);
   }
 
   function sibSetState(entry, state, info) {

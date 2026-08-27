@@ -60,15 +60,15 @@ The first local write may cause Zotero to request authorization. Choose **Always
 
 ## Scholar Inbox Digest support
 
-On `www.scholar-inbox.com/digest`, the script watches the **Relevant Papers** list and adds one extra option — a red **Z** badge — to the vertical options bar on the right of every paper card. The badge carries a small status dot and a tooltip, and it checks your local Zotero automatically in the background as each card renders.
+On `www.scholar-inbox.com/digest`, the script watches the **Relevant Papers** list and adds one extra option to the vertical options bar on the right of every paper card. It is built as a clone of the app's own menu rows (the same layout as **Bookmark**, **arXiv**, **PDF**, …): a circular **Z** icon on the left and a status label on the right. The row checks your local Zotero automatically in the background as each card renders, and both the icon and the label are colored by the result.
 
-| Button state | Dot | Click action |
+| Button state | Label (icon color) | Click action |
 | --- | --- | --- |
-| Checking | — (spinner) | Working; safe to ignore. |
-| In Zotero · has PDF | green | Open the existing PDF in Zotero. |
-| In Zotero · no PDF | amber | Download the PDF into the existing item. |
-| Not in Zotero | red | Add the paper to Zotero (metadata + PDF when possible). |
-| Unknown | — | Click to check Zotero. |
+| Checking | `Zotero…` (dimmed) | Working; safe to ignore. |
+| In Zotero · has PDF | `In Zotero` (green) | Open the existing PDF in Zotero. |
+| In Zotero · no PDF | `In Zotero · No PDF` (green) | Download the PDF into the existing item. |
+| Not in Zotero | `Add to Zotero` (red) | Add the paper to Zotero (metadata + PDF when possible). |
+| Unknown | `Zotero` (neutral) | Click to check Zotero. |
 
 Behavior notes:
 

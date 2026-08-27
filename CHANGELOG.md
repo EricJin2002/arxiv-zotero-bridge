@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.1] - 2026-08-27
+
+- Redesigned the Scholar Inbox digest button to match the look of the app's own options bar (Bookmark, arXiv, PDF, …). It is now a full menu row — a circular **Z** icon on the left and a status label on the right — cloned from the app's `NavigationItemButton`, so it inherits the same MUI layout, sizing, and hover behavior.
+- The icon and label are colored by the Zotero state instead of a small status dot: green for `In Zotero` / `In Zotero · No PDF`, red for `Add to Zotero`, and a neutral color while unknown.
+- Labels are now explicit (`Zotero`, `Zotero…`, `In Zotero`, `In Zotero · No PDF`, `Add to Zotero`) so the action is clear without a tooltip.
+
 ## [0.7.0] - 2026-08-27
 
 - Added Scholar Inbox support: on `www.scholar-inbox.com/digest`, every card in the **Relevant Papers** list gets a Zotero button in its right-side options bar.

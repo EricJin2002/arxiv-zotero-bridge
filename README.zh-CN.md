@@ -60,15 +60,15 @@ Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost`、`arxi
 
 ## Scholar Inbox Digest 支持
 
-在 `www.scholar-inbox.com/digest` 页面，脚本会监听 **Relevant Papers** 列表，并在每张卡片**右侧的垂直选项栏**里追加一个红色 **Z** 徽标按钮。按钮带一个状态小圆点和 tooltip，并会在每张卡片渲染时于后台自动检查本机 Zotero。
+在 `www.scholar-inbox.com/digest` 页面，脚本会监听 **Relevant Papers** 列表，并在每张卡片**右侧的垂直选项栏**里追加一个 Zotero 选项行。它克隆了 App 自身的菜单行样式（与 **Bookmark**、**arXiv**、**PDF** 等同一套布局）：左边是圆形 **Z** 图标，右边是状态文字。该行会在每张卡片渲染时于后台自动检查本机 Zotero，图标和文字都会按结果着色。
 
-| 按钮状态 | 圆点 | 点击操作 |
+| 按钮状态 | 文字（图标颜色） | 点击操作 |
 | --- | --- | --- |
-| 检查中 | —（转圈） | 处理中，可忽略。 |
-| 已在 Zotero · 有 PDF | 绿 | 在 Zotero 中打开原有 PDF。 |
-| 已在 Zotero · 无 PDF | 黄 | 将 PDF 下载到已有 item。 |
-| 不在 Zotero | 红 | 把论文加入 Zotero（元数据 + 可能的 PDF）。 |
-| 未知 | — | 点击检查 Zotero。 |
+| 检查中 | `Zotero…`（变淡） | 处理中，可忽略。 |
+| 已在 Zotero · 有 PDF | `In Zotero`（绿） | 在 Zotero 中打开原有 PDF。 |
+| 已在 Zotero · 无 PDF | `In Zotero · No PDF`（绿） | 将 PDF 下载到已有 item。 |
+| 不在 Zotero | `Add to Zotero`（红） | 把论文加入 Zotero（元数据 + 可能的 PDF）。 |
+| 未知 | `Zotero`（中性色） | 点击检查 Zotero。 |
 
 行为说明：
 

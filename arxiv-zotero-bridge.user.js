@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         arXiv ↔ Zotero Bridge
 // @namespace    https://arxiv.org/
-// @version      0.7.2
+// @version      0.7.3
 // @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment. Adds a Zotero action to Scholar Inbox digest paper cards.
 // @author       EricJin2002
 // @icon         https://arxiv.org/static/browse/0.3.4/images/icons/apple-touch-icon.png
@@ -14,9 +14,15 @@
 // @match        https://www.arxiv.org/abs/*
 // @match        https://www.scholar-inbox.com/*
 // @match        https://scholar-inbox.com/*
+// @match        http://127.0.0.1:23119/connector/ping*
+// @match        http://localhost:23119/connector/ping*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_openInTab
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @connect      127.0.0.1
 // @connect      localhost
 // @connect      arxiv.org
@@ -138,20 +144,41 @@
     });
   }
 
-  function rawRequest({ method = 'GET', url, headers = {}, data, responseType = 'text', timeout = 30000, onProgress }) {
+  function rawRequest({ method = 'GET', url, headers = {}, data, responseType = 'text', timeout = 30000, onProgress, redirect }) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method, url, headers, data, responseType, timeout,
-        onprogress(event) {
-          onProgress?.({ loaded: event.loaded || 0, total: event.total || 0, lengthComputable: Boolean(event.lengthComputable) });
-        },
-        onload(response) {
-          if (response.status >= 200 && response.status < 400) resolve(response);
-          else reject(Object.assign(new Error(`HTTP ${response.status}: ${response.responseText || 'request failed'}`), { status: response.status }));
-        },
-        ontimeout: () => reject(Object.assign(new Error('Request timed out'), { offline: true })),
-        onerror: (response) => reject(Object.assign(new Error(response?.error || 'Network request failed'), { offline: true })),
-      });
+      let request;
+      let settled = false;
+      const finish = (error, response) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        if (error) reject(error);
+        else resolve(response);
+      };
+      // A failed extension message may never reach the network layer, so GM's
+      // own timeout/onerror callbacks alone cannot guarantee completion.
+      const watchdog = setTimeout(() => {
+        finish(new Error('Request timed out; the browser or userscript transport did not respond'));
+        try { request?.abort(); } catch (_error) { /* already disconnected */ }
+      }, timeout);
+      try {
+        request = GM_xmlhttpRequest({
+          method, url, headers, data, responseType, timeout,
+          ...(redirect ? { redirect } : {}),
+          onprogress(event) {
+            if (!settled) onProgress?.({ loaded: event.loaded || 0, total: event.total || 0, lengthComputable: Boolean(event.lengthComputable) });
+          },
+          onload(response) {
+            if (response.status >= 200 && response.status < 400) finish(null, response);
+            else finish(Object.assign(new Error(`HTTP ${response.status}: ${response.responseText || 'request failed'}`), { status: response.status }));
+          },
+          ontimeout: () => finish(new Error('Request timed out')),
+          onabort: () => finish(new Error('Request aborted')),
+          onerror: (response) => finish(Object.assign(new Error(response?.error || 'Network request failed'), { offline: true })),
+        });
+      } catch (error) {
+        finish(error);
+      }
     });
   }
 
@@ -647,6 +674,173 @@
 
   // ---------- PDF download & import ----------
 
+  const PDF_UPLOAD = {
+    // Tampermonkey 5.5 serializes both Blob and ArrayBuffer POST bodies as
+    // binary strings. JSON escaping can expand them beyond Chromium's 64 MiB
+    // extension-message limit. Keep small requests below even the worst case.
+    inlineLimit: 8 * 1048576,
+    chunkSize: 1048576,
+    timeout: 120000,
+    keyPrefix: 'pdfUpload:',
+    hashPrefix: '#arxiv-zotero-upload=',
+  };
+
+  function localUploadUrl(value) {
+    const url = new URL(value);
+    if (!CONFIG.apiBases.some((base) => new URL(base).origin === url.origin)
+        || !/^\/api\/local\/uploads\/[a-zA-Z0-9]+$/.test(url.pathname)
+        || url.username || url.password || url.search || url.hash) {
+      throw new Error('Zotero returned an unexpected local upload address');
+    }
+    return url;
+  }
+
+  function encodeUploadChunk(bytes) {
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 8192) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    }
+    return btoa(binary);
+  }
+
+  async function waitForUploadState(key, accept, deadline, tab) {
+    let state;
+    // Subscribe explicitly: each userscript tab has its own value cache.
+    const listener = GM_addValueChangeListener(key, (_name, _oldValue, newValue) => { state = newValue; });
+    try {
+      state = GM_getValue(key, null);
+      while (Date.now() < deadline) {
+        if (tab?.closed) throw new Error('The Zotero PDF transfer tab was closed; please retry');
+        if (state?.state === 'error') {
+          throw Object.assign(new Error(state.message || 'Local PDF transfer failed'), { status: state.status });
+        }
+        if (state && accept(state)) return state;
+        await delay(50);
+      }
+      throw new Error('Local PDF transfer timed out; check that Tampermonkey can run on the Zotero transfer tab, then retry');
+    } finally {
+      GM_removeValueChangeListener(listener);
+    }
+  }
+
+  async function uploadPdfBody({ url, headers, body, onProgress }) {
+    const target = localUploadUrl(url);
+    if (body.byteLength < PDF_UPLOAD.inlineLimit) {
+      await rawRequest({ method: 'POST', url: target.href, headers, data: body.buffer,
+        timeout: PDF_UPLOAD.timeout, redirect: 'error' });
+      return;
+    }
+
+    // A same-origin tab can POST the complete Blob directly to Zotero without
+    // CORS changes or passing a large body through the extension messaging port.
+    // Only one bounded chunk is kept in private GM storage at a time. Credentials
+    // never enter page messages, the DOM, or the tab URL.
+    const id = crypto.randomUUID().replaceAll('-', '');
+    const key = PDF_UPLOAD.keyPrefix + id;
+    const deadline = Date.now() + PDF_UPLOAD.timeout;
+    let tab;
+    const cleanup = () => {
+      try { GM_deleteValue(key); } finally { tab?.close(); }
+    };
+    window.addEventListener('pagehide', cleanup, { once: true });
+    try {
+      GM_setValue(key, { state: 'start', url: target.href, headers,
+        size: body.byteLength, deadline });
+      tab = GM_openInTab(`${target.origin}/connector/ping${PDF_UPLOAD.hashPrefix}${id}`,
+        { active: false, setParent: true });
+      await waitForUploadState(key, (state) => state.state === 'ready', deadline, tab);
+      let index = 0;
+      for (let offset = 0; offset < body.byteLength; offset += PDF_UPLOAD.chunkSize) {
+        const chunk = body.subarray(offset, offset + PDF_UPLOAD.chunkSize);
+        GM_setValue(key, { state: 'chunk', index, data: encodeUploadChunk(chunk) });
+        await waitForUploadState(key, (state) => state.state === 'ack' && state.index === index, deadline, tab);
+        onProgress?.({ stage: 'transferring', loaded: offset + chunk.byteLength,
+          total: body.byteLength, lengthComputable: true });
+        index += 1;
+      }
+      onProgress?.({ stage: 'importing' });
+      GM_setValue(key, { state: 'commit' });
+      await waitForUploadState(key, (state) => state.state === 'written', deadline, tab);
+    } finally {
+      window.removeEventListener('pagehide', cleanup);
+      cleanup();
+    }
+  }
+
+  async function runLocalUploadRelay(id) {
+    const key = PDF_UPLOAD.keyPrefix + id;
+    let request = GM_getValue(key, null);
+    // GM_setValue updates another tab asynchronously. Allow its initial value
+    // to arrive if the new tab starts before the storage notification does.
+    if (!request) {
+      try {
+        request = await waitForUploadState(key, (state) => state.state === 'start',
+          Date.now() + Math.min(10000, PDF_UPLOAD.timeout));
+      } catch (_error) {
+        return;
+      }
+    }
+    // Opening /connector/ping, or forging its hash from another website, must
+    // never authorize a transfer. A live private request is required as well.
+    if (request?.state !== 'start' || !Number.isFinite(request.deadline)
+        || request.deadline <= Date.now() || request.deadline > Date.now() + PDF_UPLOAD.timeout
+        || !Number.isSafeInteger(request.size) || request.size <= 0) return;
+    try {
+      const target = localUploadUrl(request.url);
+      if (target.origin !== location.origin) throw new Error('PDF transfer origin mismatch');
+      document.title = 'Importing PDF into Zotero';
+      document.body.textContent = 'Importing PDF into Zotero… This tab closes automatically when the transfer finishes.';
+      const chunks = [];
+      let loaded = 0;
+      let index = 0;
+      GM_setValue(key, { state: 'ready' });
+      while (loaded < request.size) {
+        const chunk = await waitForUploadState(key, (state) => state.state === 'chunk', request.deadline);
+        if (chunk.index !== index || typeof chunk.data !== 'string'
+            || chunk.data.length > Math.ceil(PDF_UPLOAD.chunkSize / 3) * 4) {
+          throw new Error('Invalid PDF transfer chunk');
+        }
+        const bytes = Uint8Array.from(atob(chunk.data), (char) => char.charCodeAt(0));
+        if (bytes.byteLength !== Math.min(PDF_UPLOAD.chunkSize, request.size - loaded)) {
+          throw new Error('Incomplete PDF transfer chunk');
+        }
+        chunks.push(bytes);
+        loaded += bytes.byteLength;
+        GM_setValue(key, { state: 'ack', index });
+        index += 1;
+      }
+      await waitForUploadState(key, (state) => state.state === 'commit', request.deadline);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(1, request.deadline - Date.now()));
+      try {
+        const response = await fetch(target.href, {
+          method: 'POST', headers: request.headers,
+          body: new Blob(chunks, { type: request.headers['Content-Type'] }),
+          credentials: 'omit', redirect: 'error', signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw Object.assign(new Error(`Zotero file upload HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`),
+            { status: response.status });
+        }
+        if (Date.now() < request.deadline && GM_getValue(key, null)) {
+          GM_setValue(key, { state: 'written' });
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (error) {
+      if (Date.now() < request.deadline && GM_getValue(key, null)) {
+        GM_setValue(key, { state: 'error', message: error?.message || 'Local PDF transfer failed', status: error?.status });
+      }
+    } finally {
+      // Also clean up if the source page navigates away and cannot close us.
+      setTimeout(() => {
+        GM_deleteValue(key);
+        window.close();
+      }, Math.max(1000, request.deadline - Date.now() + 1000));
+    }
+  }
+
   async function fetchPdfBytes(pdfUrl, onProgress) {
     let host = '';
     try { host = new URL(pdfUrl).hostname; } catch (_error) { /* not a URL */ }
@@ -743,21 +937,16 @@
     if (upload.exists) return;
     if (!upload.url || !upload.uploadKey) throw new Error('Zotero did not authorize the local file import');
 
-    const uploadHost = new URL(upload.url).hostname;
-    if (!['127.0.0.1', 'localhost', '::1'].includes(uploadHost)) {
-      throw new Error('Zotero requested a non-local upload; stopped to protect privacy');
-    }
+    localUploadUrl(upload.url);
     const encoder = new TextEncoder();
     const prefix = encoder.encode(upload.prefix || '');
     const suffix = encoder.encode(upload.suffix || '');
     const body = new Uint8Array(prefix.length + pdf.byteLength + suffix.length);
     body.set(prefix); body.set(new Uint8Array(pdf), prefix.length); body.set(suffix, prefix.length + pdf.byteLength);
-    await atStage('Write PDF file', () => rawRequest({
-      method: 'POST',
+    await atStage('Write PDF file', () => uploadPdfBody({
       url: upload.url,
       headers: localWriteHeaders(credentials, { 'Content-Type': upload.contentType }),
-      data: body.buffer,
-      timeout: 120000,
+      body, onProgress,
     }));
     await atStage('Register PDF file', () => rawRequest({
       method: 'POST', url: fileEndpoint,
@@ -903,7 +1092,12 @@
         filename: `${arxivId.replace('/', '_')}.pdf`,
         onProgress: (event) => {
           if (event.stage === 'importing') {
-            renderStatus(ui, { text: 'Writing PDF to Zotero…', progress: { percent: 100 } });
+            renderStatus(ui, { text: 'Writing PDF to Zotero…', progress: { percent: null } });
+            return;
+          }
+          if (event.stage === 'transferring') {
+            const percent = Math.round(event.loaded / event.total * 100);
+            renderStatus(ui, { text: `Transferring PDF to Zotero… ${percent}%`, progress: { percent } });
             return;
           }
           const loadedMb = (event.loaded / 1048576).toFixed(1);
@@ -1782,7 +1976,12 @@
         filename: sibPdfFilename(paper),
         onProgress: (event) => {
           if (event.stage === 'importing') {
-            sibProgressToast('Writing PDF to Zotero…', true, 100);
+            sibProgressToast('Writing PDF to Zotero…');
+            return;
+          }
+          if (event.stage === 'transferring') {
+            const percent = Math.round(event.loaded / event.total * 100);
+            sibProgressToast(`Transferring PDF to Zotero… ${percent}%`, false, percent);
             return;
           }
           if (event.lengthComputable && event.total > 0) {
@@ -2099,6 +2298,12 @@
   // ---------- Entry point ----------
 
   function main() {
+    if (CONFIG.apiBases.some((base) => new URL(base).origin === location.origin)) {
+      const id = location.hash.slice(PDF_UPLOAD.hashPrefix.length);
+      if (location.pathname === '/connector/ping' && location.hash.startsWith(PDF_UPLOAD.hashPrefix)
+          && /^[a-f0-9]{32}$/.test(id)) void runLocalUploadRelay(id);
+      return;
+    }
     const arxivId = getArxivId();
     if (arxivId) {
       checkZotero(createUi(), arxivId);

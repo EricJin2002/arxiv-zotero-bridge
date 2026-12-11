@@ -58,6 +58,8 @@ Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost`、`arxi
 
 第一次进行本地写入时，Zotero 可能显示授权窗口。请选择 **始终允许 / Always Allow**，因为导入 PDF 需要多个连续的本地写操作。
 
+导入 8 MiB 及以上的 PDF 时，脚本会临时打开 Zotero 本机地址 `http://127.0.0.1:23119/connector/ping`（或 `localhost`）的后台标签页。请保留该标签页，传输结束后会自动关闭。这能避免大文件触发油猴的扩展消息大小限制。从旧版本更新后，如果油猴提示新增本机页面匹配权限，请允许脚本在这些本机页面运行。若中转标签页无法启动，会显示超时错误，可重新尝试。
+
 ## Scholar Inbox Digest 支持
 
 在 `www.scholar-inbox.com/digest` 页面，脚本会监听 **Relevant Papers** 列表，并在每张卡片**右侧的垂直选项栏**里追加一个 Zotero 选项行。它克隆了 App 自身的菜单行样式（与 **Bookmark**、**arXiv**、**PDF** 等同一套布局）：左边是圆形 **Z** 图标，右边是状态文字。该行会在每张卡片渲染时于后台自动检查本机 Zotero，图标和文字都会按结果着色。
@@ -94,6 +96,8 @@ Tampermonkey 请求权限时，请允许访问 `127.0.0.1`、`localhost`、`arxi
 
 ## 隐私与数据安全
 
+- 大文件分块与写入凭证仅通过油猴私有存储传递，传输后清理，不放进中转页面的地址或内容中；上传禁止跟随重定向。
+
 - Zotero 始终是元数据、附件、批注、标签和分类的 source of truth。
 - 始终优先使用已有 attachment。
 - 不覆盖、不替换、不删除 PDF。
@@ -117,6 +121,7 @@ Zotero 离线时脚本可以请求 `zotero://`，但浏览器可能要求用户�
 
 ```powershell
 node --check .\arxiv-zotero-bridge.user.js
+node --test .\tests\pdf-upload.test.cjs
 ```
 
 ## 当前限制

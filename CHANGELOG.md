@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.3] - 2026-12-11
+
+- Fixed large PDF imports hanging at `Writing PDF to Zotero…` when Tampermonkey's serialized request exceeded Chromium's 64 MiB extension-message limit. Uploads of 8 MiB or more now transfer through private, acknowledged 1 MiB chunks to a temporary local Zotero tab, which sends the file directly to the same-origin upload endpoint and closes automatically. Small uploads keep the existing request path.
+- Added an independent request watchdog and abort handling so a missing extension callback becomes a retryable error instead of an endless progress indicator.
+- Separated transfer progress from the final file-write stage; downloading or transferring 100% no longer implies that Zotero has finished importing the PDF.
+- Restricted upload destinations to the configured Zotero origin and upload endpoint, disabled upload redirects, and added transfer cleanup on failure or source-page closure.
+- Added dependency-free regression tests for 70 MiB byte-for-byte HTTP transfer, bounded message sizes, timeouts, aborts, corrupt chunk ordering, and destination validation.
+
 ## [0.7.2] - 2026-08-27
 
 - Fixed a bug where the Scholar Inbox options bar (Bookmark, arXiv, PDF, …) would collectively lose its labels and show only centered icons. The app hides all menu text when any label overflows its column; the long "Add to Zotero" label triggered that. The Zotero label now uses its own class outside the app's overflow probe, so it can no longer hide the other items' text.

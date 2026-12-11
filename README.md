@@ -58,6 +58,8 @@ Allow Tampermonkey to connect to `127.0.0.1`, `localhost`, `arxiv.org`, and `sch
 
 The first local write may cause Zotero to request authorization. Choose **Always Allow**, because importing a PDF requires multiple consecutive local write operations.
 
+For PDFs of 8 MiB or more, the script temporarily opens a background tab on Zotero's local `http://127.0.0.1:23119/connector/ping` page (or `localhost`). Keep this tab open until it closes automatically. This lets large files reach Zotero without exceeding Tampermonkey's extension-message limit. After updating from an older version, allow the script to run on these local pages if Tampermonkey asks. If the transfer tab cannot start, the import reports a timeout and can be retried.
+
 ## Scholar Inbox Digest support
 
 On `www.scholar-inbox.com/digest`, the script watches the **Relevant Papers** list and adds one extra option to the vertical options bar on the right of every paper card. It is built as a clone of the app's own menu rows (the same layout as **Bookmark**, **arXiv**, **PDF**, …): a circular **Z** icon on the left and a status label on the right. The row checks your local Zotero automatically in the background as each card renders, and both the icon and the label are colored by the result.
@@ -99,6 +101,7 @@ If multiple candidates have the same best score, the script refuses to choose on
 - The script never overwrites or deletes PDFs.
 - Zotero API credentials are stored only in Tampermonkey's private script storage.
 - PDF import is aborted if Zotero returns a non-loopback upload address.
+- Large-file transfer chunks and authorization headers use private Tampermonkey storage, are cleared after transfer, and are never exposed in the relay tab's URL or page content. Uploads cannot follow redirects.
 - No library data, PDFs, or annotations are sent to analytics or third-party services.
 
 ## Starting Zotero in the background
@@ -117,6 +120,7 @@ The project is deliberately distributed as one dependency-free userscript. Main 
 
 ```powershell
 node --check .\arxiv-zotero-bridge.user.js
+node --test .\tests\pdf-upload.test.cjs
 ```
 
 ## Limitations

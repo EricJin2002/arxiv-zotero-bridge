@@ -8,12 +8,12 @@ const { createHash, webcrypto } = require('node:crypto');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'arxiv-zotero-bridge.user.js'), 'utf8');
 const instrumented = source.replace(/  main\(\);\s*\}\)\(\);\s*$/, `
-  globalThis.bridge = { rawRequest, uploadPdfBody, runLocalUploadRelay, localUploadUrl, main, CONFIG, PDF_UPLOAD };
+  globalThis.bridge = { rawRequest, uploadPdfBody, runLocalUploadRelay, waitForUploadState, localUploadUrl, main, CONFIG, PDF_UPLOAD };
 })();`);
 assert.notEqual(instrumented, source, 'The test harness must expose functions without starting the page UI');
 
 function harness({ origin = 'http://127.0.0.1:23119', gmRequest, nativeFetch = fetch,
-  startRelay = true, timeout = 120000, onWrite } = {}) {
+  startRelay = true, timeout = 120000, onWrite, suspendTimers = false } = {}) {
   const values = new Map();
   const listeners = new Map();
   let nextListener = 0;
@@ -29,6 +29,11 @@ function harness({ origin = 'http://127.0.0.1:23119', gmRequest, nativeFetch = f
       location: new URL(url), document: { title: '', body: { textContent: '' } },
       window: Object.assign(new EventTarget(), { close() {} }), fetch: nativeFetch,
       setTimeout(callback, ms) {
+        if (suspendTimers) {
+          const timer = { callback, ms };
+          timers.add(timer);
+          return timer;
+        }
         const timer = setTimeout(() => { timers.delete(timer); callback(); }, ms);
         timers.add(timer);
         return timer;
@@ -57,7 +62,11 @@ function harness({ origin = 'http://127.0.0.1:23119', gmRequest, nativeFetch = f
         assert.deepEqual(Object.keys(options).sort(), ['active', 'setParent']);
         assert.equal(options.active, false);
         assert.equal(new URL(url).origin, origin);
-        const tab = { closed: false, close() { this.closed = true; } };
+        const tab = { closed: false, close() {
+          if (this.closed) return;
+          this.closed = true;
+          this.onclose?.();
+        } };
         tabs.push(tab);
         if (startRelay) {
           const relay = context(url);
@@ -75,9 +84,62 @@ function harness({ origin = 'http://127.0.0.1:23119', gmRequest, nativeFetch = f
     return result;
   }
   const page = context('https://arxiv.org/abs/2606.19980');
-  return { page, values, tabs, contexts, listeners, get maxMessageBytes() { return maxMessageBytes; },
+  return { page, values, tabs, contexts, listeners, timers, get maxMessageBytes() { return maxMessageBytes; },
     close() { for (const timer of timers) clearTimeout(timer); }, context };
 }
+
+async function withDeadline(promise) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('The event did not settle the wait without timers')), 1000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+test('storage acknowledgements advance without timers and include acknowledgements already cached', async (t) => {
+  const h = harness({ suspendTimers: true });
+  t.after(() => h.close());
+  const key = 'pdfUpload:eventTest';
+  let resolved = false;
+  const accept = (state) => state.state === 'ack' && state.index === 7;
+  const waiting = h.page.bridge.waitForUploadState(key, accept, Date.now() + 10000)
+    .then((state) => { resolved = true; return state; });
+  h.page.GM_setValue(key, { state: 'ack', index: 6 });
+  await Promise.resolve();
+  assert.equal(resolved, false, 'Another chunk acknowledgement must not advance this chunk');
+  h.page.GM_setValue(key, { state: 'ack', index: 7 });
+  assert.equal((await withDeadline(waiting)).index, 7);
+  assert.equal((await withDeadline(h.page.bridge.waitForUploadState(key, accept, Date.now() + 10000))).index, 7);
+  assert.equal(h.listeners.size, 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test('closing the transfer tab rejects immediately even when timers cannot run', async (t) => {
+  const h = harness({ suspendTimers: true, startRelay: false });
+  t.after(() => h.close());
+  const pending = h.page.bridge.uploadPdfBody({ url: 'http://127.0.0.1:23119/api/local/uploads/CLOSED',
+    headers: {}, body: new Uint8Array(8 * 1048576) });
+  h.tabs[0].close();
+  await assert.rejects(withDeadline(pending), /transfer tab was closed/);
+  assert.equal(h.values.size, 0);
+  assert.equal(h.listeners.size, 0);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.tabs[0].onclose, undefined);
+});
+
+test('state errors and expired deadlines reject and clean up event listeners', async (t) => {
+  const h = harness({ suspendTimers: true });
+  t.after(() => h.close());
+  const key = 'pdfUpload:errorTest';
+  const pending = h.page.bridge.waitForUploadState(key, (state) => state.state === 'ack', Date.now() + 10000);
+  h.page.GM_setValue(key, { state: 'error', message: 'Local write failed', status: 507 });
+  await assert.rejects(withDeadline(pending), (error) => error.message === 'Local write failed' && error.status === 507);
+  h.page.GM_setValue(key, { state: 'ack' });
+  await assert.rejects(withDeadline(h.page.bridge.waitForUploadState(key, () => true, Date.now() - 1)), /transfer timed out/);
+  assert.equal(h.listeners.size, 0);
+  assert.equal(h.timers.size, 0);
+});
 
 test('a 70 MiB binary PDF reaches a same-origin HTTP server byte-for-byte, using bounded messages', async (t) => {
   const body = new Uint8Array(70 * 1048576 + 37);

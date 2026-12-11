@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         arXiv ↔ Zotero Bridge
 // @namespace    https://arxiv.org/
-// @version      0.7.3
+// @version      0.7.4
 // @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment. Adds a Zotero action to Scholar Inbox digest paper cards.
 // @author       EricJin2002
 // @icon         https://arxiv.org/static/browse/0.3.4/images/icons/apple-touch-icon.png
@@ -703,23 +703,46 @@
     return btoa(binary);
   }
 
+  function decodeUploadChunk(data) {
+    const binary = atob(data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
   async function waitForUploadState(key, accept, deadline, tab) {
-    let state;
-    // Subscribe explicitly: each userscript tab has its own value cache.
-    const listener = GM_addValueChangeListener(key, (_name, _oldValue, newValue) => { state = newValue; });
+    let listener;
+    let timer;
+    let onClose;
+    const previousOnClose = tab?.onclose;
+    const timeoutError = () => new Error('Local PDF transfer timed out; check that Tampermonkey can run on the Zotero transfer tab, then retry');
+    const closedError = () => new Error('The Zotero PDF transfer tab was closed; please retry');
     try {
-      state = GM_getValue(key, null);
-      while (Date.now() < deadline) {
-        if (tab?.closed) throw new Error('The Zotero PDF transfer tab was closed; please retry');
-        if (state?.state === 'error') {
-          throw Object.assign(new Error(state.message || 'Local PDF transfer failed'), { status: state.status });
+      return await new Promise((resolve, reject) => {
+        const check = (state) => {
+          try {
+            if (tab?.closed) throw closedError();
+            if (Date.now() >= deadline) throw timeoutError();
+            if (state?.state === 'error') {
+              throw Object.assign(new Error(state.message || 'Local PDF transfer failed'), { status: state.status });
+            }
+            if (state && accept(state)) resolve(state);
+          } catch (error) { reject(error); }
+        };
+        // Resume directly on storage notifications, including in background tabs.
+        // Subscribe before reading the cache so an early acknowledgement isn't lost.
+        listener = GM_addValueChangeListener(key, (_name, _oldValue, state) => check(state));
+        if (tab) {
+          onClose = () => reject(closedError());
+          tab.onclose = onClose;
         }
-        if (state && accept(state)) return state;
-        await delay(50);
-      }
-      throw new Error('Local PDF transfer timed out; check that Tampermonkey can run on the Zotero transfer tab, then retry');
+        timer = setTimeout(() => reject(timeoutError()), Math.max(0, deadline - Date.now()));
+        check(GM_getValue(key, null));
+      });
     } finally {
-      GM_removeValueChangeListener(listener);
+      clearTimeout(timer);
+      if (listener !== undefined) GM_removeValueChangeListener(listener);
+      if (tab && tab.onclose === onClose) tab.onclose = previousOnClose;
     }
   }
 
@@ -800,7 +823,7 @@
             || chunk.data.length > Math.ceil(PDF_UPLOAD.chunkSize / 3) * 4) {
           throw new Error('Invalid PDF transfer chunk');
         }
-        const bytes = Uint8Array.from(atob(chunk.data), (char) => char.charCodeAt(0));
+        const bytes = decodeUploadChunk(chunk.data);
         if (bytes.byteLength !== Math.min(PDF_UPLOAD.chunkSize, request.size - loaded)) {
           throw new Error('Incomplete PDF transfer chunk');
         }

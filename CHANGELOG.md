@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.4] - 2026-12-11
+
+- Sped up PDF chunk decoding with a preallocated byte array and a direct loop, avoiding a callback for every byte.
+- Resume transfers immediately on private storage notifications instead of polling every 50 ms. Transfer-tab closure is also handled by an event; deadline and cleanup protections remain in place.
+- Kept the existing 1 MiB chunks, 8 MiB relay threshold, and upload flow. Added regression coverage for acknowledgements and tab closure while timers are suspended.
+
 ## [0.7.3] - 2026-12-11
 
 - Fixed large PDF imports hanging at `Writing PDF to Zotero…` when Tampermonkey's serialized request exceeded Chromium's 64 MiB extension-message limit. Uploads of 8 MiB or more now transfer through private, acknowledged 1 MiB chunks to a temporary local Zotero tab, which sends the file directly to the same-origin upload endpoint and closes automatically. Small uploads keep the existing request path.

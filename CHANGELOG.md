@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.5] - 2026-12-23
+
+- Save new arXiv and Scholar Inbox papers directly to the personal library with no collections, independent of the selected Zotero folder or group. Metadata writes now use the same local authorization as PDF imports.
+- Use the returned item key for PDF import so the script no longer needs to search for a newly created paper.
+
 ## [0.7.4] - 2026-12-11
 
 - Sped up PDF chunk decoding with a preallocated byte array and a direct loop, avoiding a callback for every byte.

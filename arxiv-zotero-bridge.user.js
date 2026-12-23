@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         arXiv ↔ Zotero Bridge
 // @namespace    https://arxiv.org/
-// @version      0.7.4
+// @version      0.7.5
 // @description  Show whether an arXiv paper is in local Zotero and open its existing PDF attachment. Adds a Zotero action to Scholar Inbox digest paper cards.
 // @author       EricJin2002
 // @icon         https://arxiv.org/static/browse/0.3.4/images/icons/apple-touch-icon.png
@@ -114,36 +114,6 @@
     });
   }
 
-  function gmPostOnce(base, path, body) {
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'POST',
-        url: `${base}${path}`,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Zotero-Connector-API-Version': '3',
-          'Zotero-Allowed-Request': 'true',
-        },
-        data: JSON.stringify(body),
-        timeout: 15000,
-        onload(response) {
-          if (response.status >= 200 && response.status < 300) {
-            resolve(response);
-            return;
-          }
-          const error = new Error(`Zotero HTTP ${response.status}: ${response.responseText || 'save failed'}`);
-          error.status = response.status;
-          reject(error);
-        },
-        ontimeout: () => reject(Object.assign(new Error('Zotero save timed out'), { offline: true })),
-        onerror: (response) => reject(Object.assign(
-          new Error(response?.error || 'Cannot send item to Zotero'),
-          { offline: true },
-        )),
-      });
-    });
-  }
-
   function rawRequest({ method = 'GET', url, headers = {}, data, responseType = 'text', timeout = 30000, onProgress, redirect }) {
     return new Promise((resolve, reject) => {
       let request;
@@ -214,23 +184,6 @@
       }
     }
     throw lastError || new Error('Cannot read Zotero attachment file status');
-  }
-
-  async function connectorPost(path, body) {
-    let lastError;
-    for (const apiBase of CONFIG.apiBases) {
-      const base = apiBase.replace(/\/api$/, '');
-      try {
-        const result = await gmPostOnce(base, path, body);
-        log('Connector request succeeded through', base);
-        return result;
-      } catch (error) {
-        lastError = error;
-        log('Connector request failed', base, error);
-        if (error.status) throw error;
-      }
-    }
-    throw lastError || new Error('Cannot save to Zotero');
   }
 
   async function searchZotero(query, { topOnly = false } = {}) {
@@ -480,7 +433,6 @@
       throw new Error('arXiv metadata is incomplete (title or authors missing)');
     }
     return {
-      id: `arxiv-${meta.arxivId.replace(/[^a-z0-9]/gi, '-')}`,
       itemType: 'preprint',
       title: meta.title,
       creators: meta.authors.map((name) => ({ creatorType: 'author', name })),
@@ -492,22 +444,17 @@
       archiveID: `arXiv:${meta.arxivId}`,
       libraryCatalog: 'arXiv.org',
       extra: `arXiv:${meta.arxivId}${meta.categories.length ? ` [${meta.categories.join(', ')}]` : ''}`,
-      accessDate: 'CURRENT_TIMESTAMP',
-      tags: meta.categories.map((tag) => ({ tag })),
-      notes: [],
-      // PDF is imported in a second, observable step after Zotero creates the
-      // parent item. This avoids Connector's opaque asynchronous downloader.
-      attachments: [],
+      accessDate: new Date().toISOString(),
+      tags: meta.categories.map((tag) => ({ tag, type: 1 })),
     };
   }
 
-  async function saveZoteroItem(item, uri) {
-    const sessionID = `arxiv-bridge-${crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`}`;
-    await connectorPost('/connector/saveItems', {
-      items: [item],
-      uri,
-      sessionID,
-    });
+  async function saveZoteroItem(item) {
+    // Connector saves follow the desktop selection, which may even be a group.
+    // Create the parent directly in My Library without collection membership.
+    const credentials = await getLocalWriteCredentials();
+    const { key } = await createLocalItem({ ...item, collections: [] }, credentials, 'Save paper');
+    return { key };
   }
 
   const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -670,6 +617,36 @@
       'Zotero-API-Version': '3',
       ...extra,
     };
+  }
+
+  async function createLocalItem(item, credentials, stage) {
+    const token = crypto.randomUUID().replaceAll('-', '');
+    const create = () => rawRequest({
+      method: 'POST',
+      url: `${CONFIG.apiBases[0]}/users/0/items`,
+      headers: localWriteHeaders(credentials, {
+        'Content-Type': 'application/json',
+        'Zotero-Write-Token': token,
+      }),
+      data: JSON.stringify([item]),
+    });
+    let response;
+    try {
+      response = await atStage(stage, create);
+    } catch (error) {
+      if (error.status !== 401) throw error;
+      credentials = await atStage('Renew write permission', () => getLocalWriteCredentials(true));
+      response = await atStage(stage, create);
+    }
+    // Batch writes can return HTTP 200 even when the individual item failed.
+    const result = JSON.parse(response.responseText || '{}');
+    const created = result.successful?.[0] || result.success?.[0];
+    const key = typeof created === 'string' ? created : created?.key;
+    if (!key) {
+      const failure = result.failed?.[0];
+      throw new Error(`${stage}: ${failure?.message || failure?.error || failure?.code || 'Zotero returned no item key'}`);
+    }
+    return { key, credentials };
   }
 
   // ---------- PDF download & import ----------
@@ -917,34 +894,7 @@
         contentType: 'application/pdf', charset: '', filename,
       };
 
-      const createAttachment = async () => rawRequest({
-        method: 'POST',
-        url: `${CONFIG.apiBases[0]}/users/0/items`,
-        headers: localWriteHeaders(credentials, {
-          'Content-Type': 'application/json',
-          'Zotero-Write-Token': crypto.randomUUID().replaceAll('-', ''),
-        }),
-        data: JSON.stringify([attachment]),
-      });
-      let created;
-      try {
-        created = await atStage('Create child attachment', createAttachment);
-      } catch (error) {
-        if (error.status !== 401) throw error;
-        credentials = await atStage('Renew write permission', () => getLocalWriteCredentials(true));
-        created = await atStage('Create child attachment', createAttachment);
-      }
-      const result = JSON.parse(created.responseText || '{}');
-      const createdKey = result.success?.['0'] || result.success?.[0];
-      if (!createdKey) {
-        const failure = result.failed?.['0'] || result.failed?.[0] || result;
-        const reason = typeof failure === 'string'
-          ? failure
-          : failure?.message || failure?.error || failure?.code || JSON.stringify(failure);
-        throw new Error(`Create child attachment rejected by Zotero: ${reason}`);
-      }
-      attachmentKey = typeof createdKey === 'string' ? createdKey : createdKey.key;
-      if (!attachmentKey) throw new Error(`Zotero returned an invalid attachment key: ${JSON.stringify(createdKey)}`);
+      ({ key: attachmentKey, credentials } = await createLocalItem(attachment, credentials, 'Create child attachment'));
       log('Created PDF attachment', { attachmentKey });
     }
 
@@ -1078,31 +1028,16 @@
   async function handleAdd(ui, arxivId) {
     renderStatus(ui, { text: 'Saving metadata to Zotero…' });
     try {
-      await saveZoteroItem(buildArxivZoteroItem(arxivMetaFromDom(arxivId)), `https://arxiv.org/abs/${arxivId}`);
-      renderStatus(ui, { text: 'Metadata saved · preparing PDF…', tone: 'ok' });
-
-      // Connector saving may return just before the new parent becomes visible
-      // through the Local API. Wait only for the parent, then use our observable
-      // PDF importer rather than Connector's opaque attachment downloader.
-      for (let attempt = 0; attempt < 10; attempt += 1) {
-        await delay(attempt < 3 ? 350 : 700);
-        const match = await findZoteroItemByArxivId(arxivId, getPageTitle());
-        if (match.status !== 'found') continue;
-        await handleDownloadPdf(ui, match.item, arxivId);
-        return;
-      }
-
-      renderStatus(ui, {
-        text: 'Metadata saved · waiting for Zotero index',
-        tone: 'warn',
-        action: { label: 'Refresh status', onClick: () => checkZotero(ui, arxivId) },
-      });
+      const item = await saveZoteroItem(buildArxivZoteroItem(arxivMetaFromDom(arxivId)));
+      await handleDownloadPdf(ui, item, arxivId);
     } catch (error) {
       console.error('[arXiv Zotero] Save failed:', error);
       renderStatus(ui, {
-        text: 'Could not save to Zotero',
+        text: error.message?.includes('Always Allow')
+          ? 'Zotero authorization required · choose Always Allow'
+          : 'Could not save to Zotero',
         tone: 'warn',
-        action: { label: 'Retry', onClick: () => handleAdd(ui, arxivId) },
+        action: { label: 'Refresh status', onClick: () => checkZotero(ui, arxivId) },
       });
     }
   }
@@ -1914,17 +1849,14 @@
     else if (paper.arxivesDoi && source === 'chemrxiv') preprintUrl = `https://chemrxiv.org/engage/chemrxiv/article-details/${paper.paperSourceId || paper.arxivesDoi}`;
 
     const item = {
-      id: `sib-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       itemType: isPreprint ? 'preprint' : 'journalArticle',
       title: paper.title,
       creators: authors.map((name) => ({ creatorType: 'author', name })),
       abstractNote: paper.abstract || '',
       date: paper.date || '',
       url: isArxiv ? `https://arxiv.org/abs/${paper.arxivId}` : (isPreprint ? (preprintUrl || paper.url) : (paper.url || '')),
-      accessDate: 'CURRENT_TIMESTAMP',
+      accessDate: new Date().toISOString(),
       tags: [],
-      notes: [],
-      attachments: [],
     };
     if (paper.doi) item.DOI = paper.doi;
     if (isArxiv) {
@@ -1950,30 +1882,15 @@
 
   async function sibAddToZotero(entry, paper) {
     sibProgressToast('Saving metadata to Zotero…');
-    const item = await buildSibZoteroItem(paper);
-    await saveZoteroItem(item, paper.url || location.href);
+    const item = await saveZoteroItem(await buildSibZoteroItem(paper));
     sibProgressToast('Metadata saved · preparing PDF…', true);
-
-    let match = null;
-    for (let attempt = 0; attempt < 10 && !match; attempt += 1) {
-      await delay(attempt < 3 ? 350 : 700);
-      const found = paper.arxivId
-        ? await findZoteroItemByArxivId(paper.arxivId, paper.title)
-        : await findZoteroItemByText({ title: paper.title, doi: paper.doi });
-      if (found.status === 'found') match = found;
-    }
-    if (!match) {
-      sibRemoveProgressToast();
-      sibToast('Metadata saved · waiting for Zotero index', 'warn', 8000);
-      return;
-    }
-
-    sib.lastInfo.set(entry.key, { item: match.item, pdfs: [], paper });
+    sib.lastInfo.set(entry.key, { item, pdfs: [], paper });
+    sib.state.set(entry.key, 'nopdf');
     if (paper.pdfUrl) {
-      await sibImportPdf(entry, paper, match.item);
+      await sibImportPdf(entry, paper, item);
     } else {
-      const pdfs = await getPdfAttachments(match.item);
-      sib.lastInfo.set(entry.key, { item: match.item, pdfs, paper });
+      const pdfs = await getPdfAttachments(item);
+      sib.lastInfo.set(entry.key, { item, pdfs, paper });
       sib.state.set(entry.key, pdfs.length ? 'ok' : 'nopdf');
       sibApplyState(entry, sib.state.get(entry.key));
       sibRemoveProgressToast();

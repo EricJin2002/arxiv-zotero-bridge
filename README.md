@@ -13,7 +13,8 @@ It answers one question immediately: **is this paper already in Zotero?** If it 
 - Displays a compact status inside arXiv's **Access Paper** panel.
 - On the Scholar Inbox **Digest** page, adds a Zotero button to the right-side options bar of every paper card in **Relevant Papers**.
 - Opens the existing Zotero PDF attachment through `zotero://open-pdf`.
-- Saves new papers with title, authors, abstract, date, arXiv ID, URL, DOI, and categories.
+- Saves new papers from arXiv and Scholar Inbox to **My Library → Unfiled Items**, even when a collection or group library is selected. Existing items keep their collections.
+- Preserves the title, authors, abstract, date, arXiv ID, URL, and DOI. arXiv categories are saved as tags.
 - Recovers a missing PDF by attaching it to the existing Zotero item instead of creating a duplicate parent item.
 - Shows PDF download size and progress.
 - Can attempt to launch Zotero when its local API is unavailable.

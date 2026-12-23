@@ -13,7 +13,8 @@
 - 将紧凑状态栏融入 arXiv 的 **Access Paper** 区域。
 - 在 Scholar Inbox 的 **Digest** 页面，为 **Relevant Papers** 中每张卡片右侧的选项栏增加一个 Zotero 按钮。
 - 通过 `zotero://open-pdf` 打开 Zotero 中原有的 PDF attachment。
-- 保存新论文的标题、作者、摘要、日期、arXiv ID、URL、DOI 和分类。
+- 从 arXiv 和 Scholar Inbox 新增的论文都会出现在**我的文库 → 未分类条目**中，即使当前选中了其他分类或群组文库。已有论文的分类保持不变。
+- 保存标题、作者、摘要、日期、arXiv ID、URL 和 DOI。arXiv 学科分类会保存为标签。
 - 文献已存在但缺少 PDF 时，将 PDF 附加到原 item，而不是创建重复父条目。
 - 显示 PDF 下载大小和进度条。
 - Zotero 未运行时可尝试唤起 Zotero。
